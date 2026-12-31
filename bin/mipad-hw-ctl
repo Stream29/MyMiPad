@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Polkit-backed Xiaomi Pad 8 Pro (piano) battery charge policy helper."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+BATTERIES = ("bq27z561-0", "bq27z561-1")
+VALID_MODES = ("conservation", "preserve80", "inhibit", "full")
+UDEV_RULE = Path("/etc/udev/rules.d/80-piano-charge-limit.rules")
+BEHAV_STATE = Path("/var/lib/tablet-charge/behaviour")
+
+
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _read_int(path: Path) -> int | None:
+    try:
+        return int(_read_text(path))
+    except ValueError:
+        return None
+
+
+def _active_bracket(raw: str, default: str) -> str:
+    for tok in raw.split():
+        if tok.startswith("[") and tok.endswith("]"):
+            return tok[1:-1]
+    return default
+
+
+def _bat_dirs() -> list[Path]:
+    root = Path("/sys/class/power_supply")
+    return [root / b for b in BATTERIES if (root / b).is_dir()]
+
+
+def current_mode() -> str:
+    dirs = _bat_dirs()
+    if not dirs:
+        return "full"
+    d = dirs[0]
+    behav = _active_bracket(_read_text(d / "charge_behaviour"), "auto")
+    if behav == "inhibit-charge":
+        return "inhibit"
+    end_th = _read_int(d / "charge_control_end_threshold")
+    if end_th is None or end_th >= 100:
+        return "full"
+    if end_th <= 85:
+        return "preserve80"
+    return "conservation"
+
+
+def _set_upower_threshold(enabled: bool) -> None:
+    val = "true" if enabled else "false"
+    for b in ("battery_bq27z561_0", "battery_bq27z561_1"):
+        subprocess.run(
+            [
+                "gdbus", "call", "--system",
+                "--dest", "org.freedesktop.UPower",
+                "--object-path", f"/org/freedesktop/UPower/devices/{b}",
+                "--method", "org.freedesktop.UPower.Device.EnableChargeThreshold",
+                val,
+            ],
+            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+
+def _write_udev_limit(start: int, end: int) -> None:
+    UDEV_RULE.parent.mkdir(parents=True, exist_ok=True)
+    UDEV_RULE.write_text(
+        "# Local override of /usr/lib/udev/rules.d/80-piano-charge-limit.rules\n"
+        f'ACTION=="add|change", SUBSYSTEM=="power_supply", KERNEL=="bq27z561-[01]", '
+        f'TEST=="charge_control_start_threshold", TEST=="charge_control_end_threshold", '
+        f'ENV{{CHARGE_LIMIT}}="{start},{end}"\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["udevadm", "control", "--reload-rules"], check=False)
+    subprocess.run(["udevadm", "trigger", "-s", "power_supply"], check=False)
+    # Restart upower so it reloads the updated udev CHARGE_LIMIT immediately
+    subprocess.run(["systemctl", "restart", "upower.service"], check=False)
+    time.sleep(0.8)
+
+
+def _apply_thresholds(start: int, end: int) -> None:
+    for d in _bat_dirs():
+        sp = d / "charge_control_start_threshold"
+        ep = d / "charge_control_end_threshold"
+        cur_end = _read_int(ep) or 100
+        if cur_end > start:
+            sp.write_text(f"{start}\n", encoding="utf-8")
+            ep.write_text(f"{end}\n", encoding="utf-8")
+        else:
+            ep.write_text(f"{end}\n", encoding="utf-8")
+            sp.write_text(f"{start}\n", encoding="utf-8")
+
+
+def _apply_behaviour(behav: str) -> None:
+    for d in _bat_dirs():
+        bp = d / "charge_behaviour"
+        if bp.exists():
+            bp.write_text(f"{behav}\n", encoding="utf-8")
+    BEHAV_STATE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = BEHAV_STATE.with_suffix(".tmp")
+    tmp.write_text(f"{behav}\n", encoding="utf-8")
+    tmp.replace(BEHAV_STATE)
+
+
+def apply_root(mode: str) -> int:
+    if mode not in VALID_MODES:
+        print(f"Invalid charge mode: {mode!r}", file=sys.stderr)
+        return 2
+    try:
+        if mode == "inhibit":
+            _apply_behaviour("inhibit-charge")
+            return 0
+        _apply_behaviour("auto")
+        if mode == "full":
+            _set_upower_threshold(False)
+            _apply_thresholds(0, 100)
+            return 0
+        if mode == "preserve80":
+            _write_udev_limit(75, 80)
+            _set_upower_threshold(True)
+            _apply_thresholds(75, 80)
+            return 0
+        # conservation (93%-98% matching ThinkPad)
+        _write_udev_limit(93, 98)
+        _set_upower_threshold(True)
+        _apply_thresholds(93, 98)
+        return 0
+    except OSError as exc:
+        print(f"Failed to update MiPad charge policy: {exc}", file=sys.stderr)
+        return 1
+
+
+def elevate(*args: str) -> int:
+    cmd = [sys.executable, str(Path(__file__).resolve()), *args]
+    if os.geteuid() == 0:
+        return apply_root(args[1]) if len(args) == 2 and args[0] == "--apply-charge-root" else 2
+    for helper in ("run0", "pkexec"):
+        if subprocess.run(["which", helper], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            prefix = [helper, "--pipe"] if helper == "run0" else [helper]
+            return subprocess.run([*prefix, *cmd]).returncode
+    return subprocess.run(["sudo", *cmd]).returncode
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) == 2 and argv[0] == "--apply-charge-root":
+        return apply_root(argv[1])
+    if len(argv) >= 2 and argv[0] == "charge-mode":
+        if argv[1] == "get":
+            print(current_mode())
+            return 0
+        if argv[1] == "set" and len(argv) == 3:
+            mode = argv[2]
+            if mode not in VALID_MODES:
+                print(f"Invalid charge mode: {mode!r}", file=sys.stderr)
+                return 2
+            return elevate("--apply-charge-root", mode)
+    print(
+        "Usage:\n"
+        "  mipad-hw-ctl charge-mode get\n"
+        "  mipad-hw-ctl charge-mode set <conservation|preserve80|inhibit|full>\n",
+        file=sys.stderr,
+    )
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

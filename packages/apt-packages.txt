@@ -40,3 +40,9 @@ libgtk-4-dev
 libadwaita-1-dev
 libasound2-dev
 libxml2-dev
+
+# Desktop applications (ARM64 native)
+foot
+vlc
+foliate
+flatpak

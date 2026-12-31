@@ -6,22 +6,31 @@ REPO="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 mkdir -p \
   "$HOME/.local/bin" \
   "$HOME/.config/fcitx5/conf" \
+  "$HOME/.config/foot" \
+  "$HOME/.config/mysettings/conf.d" \
   "$HOME/.config/tmux" \
   "$HOME/.config/systemd/user" \
   "$HOME/.local/share/fcitx5/rime" \
   "$HOME/.local/share/applications"
 
 install -m 755 "$REPO/bin/auto-power-profile" "$HOME/.local/bin/auto-power-profile"
+install -m 755 "$REPO/bin/mipad-hw-ctl" "$HOME/.local/bin/mipad-hw-ctl"
+install -m 755 "$REPO/bin/caffeine-lock-sync" "$HOME/.local/bin/caffeine-lock-sync"
 install -m 644 "$REPO/home/.config/systemd/user/auto-power-profile.service" "$HOME/.config/systemd/user/auto-power-profile.service"
+install -m 644 "$REPO/home/.config/systemd/user/caffeine-lock-sync.service" "$HOME/.config/systemd/user/caffeine-lock-sync.service"
 install -m 644 "$REPO/home/.config/tmux/tmux.conf" "$HOME/.config/tmux/tmux.conf"
+install -m 644 "$REPO/home/.config/foot/foot.ini" "$HOME/.config/foot/foot.ini"
+install -m 644 "$REPO/home/.config/foot/ubuntu-palette.ini" "$HOME/.config/foot/ubuntu-palette.ini"
+install -m 644 "$REPO/home/.config/mysettings/conf.d/10-hardware.toml" "$HOME/.config/mysettings/conf.d/10-hardware.toml"
 cp -a "$REPO/home/.config/fcitx5/." "$HOME/.config/fcitx5/"
 install -m 644 "$REPO/home/.local/share/fcitx5/rime/default.custom.yaml" "$HOME/.local/share/fcitx5/rime/default.custom.yaml"
 install -m 644 "$REPO/home/.local/share/fcitx5/rime/rime_ice.custom.yaml" "$HOME/.local/share/fcitx5/rime/rime_ice.custom.yaml"
+install -m 644 "$REPO/home/.local/share/applications/mysettings.desktop" "$HOME/.local/share/applications/mysettings.desktop"
 
 if [ -x "$HOME/.local/bin/rnote" ]; then
   install -m 644 "$REPO/home/.local/share/applications/rnote.desktop" "$HOME/.local/share/applications/rnote.desktop"
-  update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 fi
+update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 
 if command -v dconf >/dev/null 2>&1; then
   dconf load / < "$REPO/gnome/dconf-settings.ini"
@@ -29,5 +38,5 @@ if command -v dconf >/dev/null 2>&1; then
 fi
 
 systemctl --user daemon-reload
-systemctl --user enable --now auto-power-profile.service
+systemctl --user enable --now auto-power-profile.service caffeine-lock-sync.service
 echo "MyMiPad user configuration applied."

@@ -1,0 +1,66 @@
+# Declarative Xiaomi Pad 8 Pro (piano) hardware & battery policy controls.
+
+[[pages]]
+id = "hardware"
+title = "Hardware & Power"
+icon = "computer-symbolic"
+order = 10
+
+[[pages.groups]]
+id = "power-delivery"
+title = "Power Delivery & Battery Policy"
+order = 5
+
+[[pages.groups.items]]
+id = "battery-charge-mode"
+type = "choice"
+title = "Battery Charge Mode"
+subtitle = "Dual-cell bq27z561 charge threshold and AC bypass policy (prompts via Polkit)"
+icon = "power-profile-balanced-symbolic"
+order = 20
+get = ["/home/stream/.local/bin/mipad-hw-ctl", "charge-mode", "get"]
+set = ["/home/stream/.local/bin/mipad-hw-ctl", "charge-mode", "set", "{value}"]
+options = [
+  { value = "conservation", label = "93%–98% Auto (ThinkPad parity)" },
+  { value = "preserve80", label = "75%–80% Preserve Health" },
+  { value = "inhibit", label = "AC Bypass (Hold)" },
+  { value = "full", label = "100% Full Charge" },
+]
+
+[[pages.groups.items]]
+id = "auto-power-profile"
+type = "switch"
+title = "Auto Power Profile on AC/Battery"
+subtitle = "Automatically switch between Performance on AC and Power Saver on battery (tuned-ppd)"
+icon = "power-profile-performance-symbolic"
+order = 30
+check = ["systemctl", "--user", "is-active", "--quiet", "auto-power-profile.service"]
+turn_on = ["systemctl", "--user", "enable", "--now", "auto-power-profile.service"]
+turn_off = ["systemctl", "--user", "disable", "--now", "auto-power-profile.service"]
+
+[[pages.groups.items]]
+id = "caffeine-lock-sync"
+type = "switch"
+title = "Caffeine Lock & Sleep Sync"
+subtitle = "Coordinate GNOME lock policy and shared Caffeine sleep inhibition"
+icon = "system-lock-screen-symbolic"
+order = 35
+check = ["systemctl", "--user", "is-active", "--quiet", "caffeine-lock-sync.service"]
+turn_on = ["systemctl", "--user", "enable", "--now", "caffeine-lock-sync.service"]
+turn_off = ["systemctl", "--user", "disable", "--now", "caffeine-lock-sync.service"]
+
+[[pages.groups]]
+id = "tablet-controls"
+title = "Tablet Input & System"
+order = 15
+
+[[pages.groups.items]]
+id = "osk-tablet"
+type = "switch"
+title = "Tablet On-Screen Keyboard (osk-tablet)"
+subtitle = "Full-width OSK with arrow keys and Fcitx 5 support when magnetic keyboard is detached"
+icon = "input-keyboard-symbolic"
+order = 10
+check = ["bash", "-c", "gnome-extensions list --enabled | grep -qx osk-tablet@tablet-linux"]
+turn_on = ["gnome-extensions", "enable", "osk-tablet@tablet-linux"]
+turn_off = ["gnome-extensions", "disable", "osk-tablet@tablet-linux"]

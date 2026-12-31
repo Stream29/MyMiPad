@@ -44,6 +44,17 @@ check = ["/home/stream/.local/bin/piano-osk-ctl", "check", "split-landscape"]
 turn_on = ["/home/stream/.local/bin/piano-osk-ctl", "set", "split-landscape", "true"]
 turn_off = ["/home/stream/.local/bin/piano-osk-ctl", "set", "split-landscape", "false"]
 
+[[pages.groups.items]]
+id = "piano-osk-panel-toggle"
+type = "switch"
+title = "Top Bar Keyboard Toggle"
+subtitle = "Show an on-demand keyboard toggle button in the top bar (works even without text-input-v3 focus)"
+icon = "input-keyboard-symbolic"
+order = 40
+check = ["/home/stream/.local/bin/piano-osk-ctl", "check", "panel-osk-toggle"]
+turn_on = ["/home/stream/.local/bin/piano-osk-ctl", "set", "panel-osk-toggle", "true"]
+turn_off = ["/home/stream/.local/bin/piano-osk-ctl", "set", "panel-osk-toggle", "false"]
+
 [[pages.groups]]
 id = "keyboard-height"
 title = "Keyboard Height"
@@ -153,6 +164,17 @@ options = [
   { value = "24", label = "24 px" },
   { value = "32", label = "32 px (Slow)" },
 ]
+
+[[pages.groups.items]]
+id = "piano-osk-touch-open-terminal"
+type = "switch"
+title = "Tap Terminal to Open Keyboard"
+subtitle = "Automatically open the on-screen keyboard on a short single-finger tap inside foot or other terminals in touch mode"
+icon = "utilities-terminal-symbolic"
+order = 50
+check = ["/home/stream/.local/bin/piano-osk-ctl", "check", "touch-open-on-terminal"]
+turn_on = ["/home/stream/.local/bin/piano-osk-ctl", "set", "touch-open-on-terminal", "true"]
+turn_off = ["/home/stream/.local/bin/piano-osk-ctl", "set", "touch-open-on-terminal", "false"]
 
 [[pages.groups]]
 id = "input-method"

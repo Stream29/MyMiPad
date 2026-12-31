@@ -69,8 +69,9 @@ libadwaita-1-dev
 libasound2-dev
 libxml2-dev
 
-# Desktop applications (ARM64 native)
+# Desktop applications & keyboard remapping (ARM64 native)
 foot
+keyd
 vlc
 foliate
 flatpak

@@ -11,6 +11,7 @@ mkdir -p \
   "$HOME/.config/tmux" \
   "$HOME/.config/systemd/user" \
   "$HOME/.local/share/fcitx5/rime" \
+  "$HOME/.local/share/gnome-shell/extensions" \
   "$HOME/.local/share/applications"
 
 install -m 755 "$REPO/bin/auto-power-profile" "$HOME/.local/bin/auto-power-profile"
@@ -31,6 +32,16 @@ install -m 644 "$REPO/home/.local/share/applications/mysettings.desktop" "$HOME/
 
 if [ -f "$REPO/piano-osk/extension/metadata.json" ]; then
   "$HOME/.local/bin/piano-osk-ctl" install "$REPO/piano-osk"
+fi
+
+if [ -d "$REPO/home/.local/share/gnome-shell/extensions" ]; then
+  for ext_dir in "$REPO/home/.local/share/gnome-shell/extensions"/*/; do
+    [ -f "$ext_dir/metadata.json" ] || continue
+    ext_uuid="$(basename "$ext_dir")"
+    mkdir -p "$HOME/.local/share/gnome-shell/extensions/$ext_uuid"
+    cp -a "$ext_dir/." "$HOME/.local/share/gnome-shell/extensions/$ext_uuid/"
+    chmod -R a+rX "$HOME/.local/share/gnome-shell/extensions/$ext_uuid"
+  done
 fi
 
 if [ -x "$HOME/.local/bin/rnote" ]; then

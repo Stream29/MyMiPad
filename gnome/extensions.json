@@ -4,56 +4,91 @@
   "extensions": [
     {
       "uuid": "piano-osk@device-management",
+      "name": "Piano OSK",
       "scope": "user",
       "enabled": true,
+      "version": 1,
+      "shell_version": ["50"],
+      "settings_schema": "org.gnome.shell.extensions.piano-osk",
       "source": "https://github.com/Stream29/piano-osk",
       "replaces": [
         "osk-tablet@tablet-linux",
         "kimpanel@kde.org"
       ],
-      "notes": "Unified tablet on-screen keyboard and Fcitx 5 candidate panel (40pt tri-state top bar, dedicated number row, landscape split layout, spacebar swipe cursor, key preview). Managed via bin/piano-osk-ctl."
+      "notes": "Submodule piano-osk/; unified tablet on-screen keyboard and Fcitx 5 candidate panel (40pt tri-state top bar, dedicated number row, landscape split layout, spacebar swipe cursor, key preview, top bar OSK toggle, touch-mode terminal tap auto-open). Managed via bin/piano-osk-ctl."
     },
     {
       "uuid": "osk-tablet@tablet-linux",
+      "name": "Tablet on-screen keyboard",
       "scope": "system",
       "enabled": false,
       "notes": "Replaced by piano-osk@device-management; explicitly listed in disabled-extensions. Restored by `piano-osk-ctl rollback`."
     },
     {
       "uuid": "charge-indicator@tablet-linux",
+      "name": "Tablet Charging Power",
       "scope": "system",
       "enabled": true,
       "notes": "Top bar charging power indicator and pause-charging toggle."
     },
     {
       "uuid": "kimpanel@kde.org",
+      "name": "Input Method Panel",
       "scope": "system",
       "enabled": false,
       "notes": "Replaced by piano-osk@device-management; explicitly listed in disabled-extensions to override /usr/share/ubuntu/gnome-shell/modes/ubuntu.json. Restored by `piano-osk-ctl rollback`."
     },
     {
       "uuid": "clipboard-indicator@tudmotu.com",
+      "name": "Clipboard Indicator",
       "scope": "user",
       "enabled": true,
-      "notes": "Synced with MyUbuntu memory-leak/lazy-image patch (v74)."
+      "version": 74,
+      "shell_version": ["47", "48", "49", "50", "51"],
+      "settings_schema": "org.gnome.shell.extensions.clipboard-indicator",
+      "source": "https://github.com/Tudmotu/gnome-shell-extension-clipboard-indicator",
+      "notes": "Toggle menu bound to <Super>v; carries gnome/patches/clipboard-indicator.patch (PopupMenuSection Main.sessionMode leak fix and lazy-loading cached image bytes from disk, synced with MyUbuntu v74)."
     },
     {
       "uuid": "caffeine@patapon.info",
+      "name": "Caffeine",
       "scope": "user",
       "enabled": true,
-      "notes": "Manual keep-awake toggle."
+      "version": 61,
+      "shell_version": ["45", "46", "47", "48", "49", "50", "51"],
+      "settings_schema": "org.gnome.shell.extensions.caffeine",
+      "source": "https://github.com/eonpatapon/gnome-shell-extension-caffeine",
+      "notes": "Manual keep-awake Quick Settings toggle (show-toggle=true, show-indicator='only-active', enable-fullscreen=false), paired with user service caffeine-lock-sync.service."
     },
     {
       "uuid": "url-highlighter-fix@device-management",
+      "name": "URL Highlighter Performance Fix",
       "scope": "user",
       "enabled": true,
-      "notes": "O(1) notification URL hit-testing workaround for GNOME Shell 50."
+      "version": 1,
+      "shell_version": ["50", "51"],
+      "settings_schema": null,
+      "notes": "Repository-maintained under home/.local/share/gnome-shell/extensions/url-highlighter-fix@device-management/; O(1) notification URL hit-testing workaround for GNOME Shell 50."
     },
     {
       "uuid": "snapgo-pin@device-management",
+      "name": "Snapgo Pin Helper",
       "scope": "user",
       "enabled": true,
-      "notes": "Manages native Wayland Snapgo pin windows (always on top, sticky across workspaces, initial placement, and capture-overlay tucking) over private D-Bus."
+      "version": 1,
+      "shell_version": ["50", "51"],
+      "settings_schema": null,
+      "notes": "Repository-maintained under home/.local/share/gnome-shell/extensions/snapgo-pin@device-management/; manages native Wayland Snapgo pin windows (always on top, sticky across workspaces, initial placement, and capture-overlay tucking) over private D-Bus."
+    },
+    {
+      "uuid": "lid-window-suspend@device-management",
+      "name": "Lid Window Suspend",
+      "scope": "user",
+      "enabled": true,
+      "version": 1,
+      "shell_version": ["50", "51"],
+      "settings_schema": null,
+      "notes": "Repository-maintained under home/.local/share/gnome-shell/extensions/lid-window-suspend@device-management/; watches org.freedesktop.login1.Manager LidClosed (backed by gpio-keys SW_LID / nanosic-hall-state Hall cover sensor) and parks windows on an empty workspace when closed without an external monitor or ScreenShield (e.g. while Caffeine keeps S0 awake) so Mutter emits Wayland XDG_TOPLEVEL_STATE_SUSPENDED."
     },
     {
       "uuid": "ding@rastersoft.com",
@@ -72,6 +107,21 @@
     },
     {
       "uuid": "ubuntu-dock@ubuntu.com",
+      "scope": "system",
+      "enabled": true
+    },
+    {
+      "uuid": "snapd-prompting@canonical.com",
+      "scope": "system",
+      "enabled": true
+    },
+    {
+      "uuid": "snapd-search-provider@canonical.com",
+      "scope": "system",
+      "enabled": true
+    },
+    {
+      "uuid": "web-search-provider@ubuntu.com",
       "scope": "system",
       "enabled": true
     }

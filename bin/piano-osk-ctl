@@ -33,6 +33,8 @@ BOOL_KEYS = frozenset({
     "key-preview",
     "clipboard-history",
     "show-indicator",
+    "panel-osk-toggle",
+    "touch-open-on-terminal",
     "floating-vertical",
 })
 

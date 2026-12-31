@@ -1,0 +1,626 @@
+#!/usr/bin/python3 -I
+"""Restricted root helper for Xiaomi Pad 8 Pro (piano) dual-cell charging policy.
+
+Public CLI (strictly one positional mode argument):
+  pkexec /usr/local/libexec/mipad-charge-ctl conservation
+  pkexec /usr/local/libexec/mipad-charge-ctl preserve80
+  pkexec /usr/local/libexec/mipad-charge-ctl inhibit
+  pkexec /usr/local/libexec/mipad-charge-ctl full
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import fcntl
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Callable
+
+VALID_MODES = frozenset({
+    "conservation",
+    "preserve80",
+    "inhibit",
+    "full",
+})
+
+BATTERIES = ("bq27z561-0", "bq27z561-1")
+UPOWER_DEVICES = ("battery_bq27z561_0", "battery_bq27z561_1")
+
+POWER_SUPPLY_ROOT = Path("/sys/class/power_supply")
+UDEV_RULE_PATH = Path("/etc/udev/rules.d/80-piano-charge-limit.rules")
+BEHAV_DIR = Path("/var/lib/tablet-charge")
+BEHAV_STATE_PATH = BEHAV_DIR / "behaviour"
+LOCK_PATH = Path("/run/mipad-charge-ctl.lock")
+
+BIN_UDEVADM = "/usr/bin/udevadm"
+BIN_SYSTEMCTL = "/usr/bin/systemctl"
+BIN_GDBUS = "/usr/bin/gdbus"
+
+UPOWER_WAIT_SECONDS = 10.0
+SUBPROCESS_TIMEOUT_SECONDS = 10.0
+
+EXIT_OK = 0
+EXIT_INVALID_ARG = 2
+EXIT_NOT_ROOT = 3
+EXIT_PRECONDITION = 4
+EXIT_LOCK_BUSY = 5
+EXIT_FAILED_RESTORED = 6
+EXIT_FAILED_PARTIAL = 7
+
+MODE_TARGETS = {
+    "conservation": ("auto", (93, 98), True, (93, 98)),
+    "preserve80": ("auto", (75, 80), True, (75, 80)),
+    "inhibit": ("inhibit-charge", None, None, None),
+    "full": ("auto", (0, 100), False, None),
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class CellState:
+    name: str
+    behaviour: str
+    start: int
+    end: int
+
+
+@dataclasses.dataclass(frozen=True)
+class Snapshot:
+    cells: tuple[CellState, CellState]
+    upower_enabled: tuple[bool, bool]
+    udev_exists: bool
+    udev_content: str
+    behav_exists: bool
+    behav_content: str
+
+
+@dataclasses.dataclass(frozen=True)
+class Plan:
+    mode: str
+    behaviour: str
+    thresholds: tuple[int, int] | None
+    upower_enabled: bool | None
+    udev_limit: tuple[int, int] | None
+    udev_content: str | None
+    needs_udev_change: bool
+    needs_upower_change: bool
+    needs_threshold_change: bool
+    needs_behaviour_change: bool
+    needs_persist_change: bool
+
+    @property
+    def is_noop(self) -> bool:
+        return not (
+            self.needs_udev_change
+            or self.needs_upower_change
+            or self.needs_threshold_change
+            or self.needs_behaviour_change
+            or self.needs_persist_change
+        )
+
+
+class ChargeCtlError(Exception):
+    def __init__(self, message: str, exit_code: int = EXIT_FAILED_RESTORED):
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+class ExternalConflictError(ChargeCtlError):
+    pass
+
+
+@dataclasses.dataclass
+class RuntimeEnv:
+    power_supply_root: Path = POWER_SUPPLY_ROOT
+    udev_rule_path: Path = UDEV_RULE_PATH
+    behav_state_path: Path = BEHAV_STATE_PATH
+    lock_path: Path = LOCK_PATH
+    geteuid: Callable[[], int] = os.geteuid
+    run_cmd: Callable[..., subprocess.CompletedProcess] = subprocess.run
+    chown_enabled: bool = True
+    sleep: Callable[[float], None] = time.sleep
+    monotonic: Callable[[], float] = time.monotonic
+
+
+def format_udev_rule(start: int, end: int) -> str:
+    if (start, end) not in {(93, 98), (75, 80)}:
+        raise ChargeCtlError(f"Unsupported udev CHARGE_LIMIT pair: {start},{end}", EXIT_INVALID_ARG)
+    return (
+        "# Local override of /usr/lib/udev/rules.d/80-piano-charge-limit.rules\n"
+        'ACTION=="add|change", SUBSYSTEM=="power_supply", KERNEL=="bq27z561-[01]", '
+        'TEST=="charge_control_start_threshold", TEST=="charge_control_end_threshold", '
+        f'ENV{{CHARGE_LIMIT}}="{start},{end}"\n'
+    )
+
+
+def _parse_active_bracket(raw: str) -> str:
+    for tok in raw.split():
+        if tok.startswith("[") and tok.endswith("]"):
+            return tok[1:-1]
+    stripped = raw.strip()
+    if stripped in {"auto", "inhibit-charge"}:
+        return stripped
+    raise ChargeCtlError(f"Unrecognized charge_behaviour value: {raw!r}", EXIT_PRECONDITION)
+
+
+def _read_cell(env: RuntimeEnv, name: str) -> CellState:
+    cell_dir = env.power_supply_root / name
+    behav_p = cell_dir / "charge_behaviour"
+    start_p = cell_dir / "charge_control_start_threshold"
+    end_p = cell_dir / "charge_control_end_threshold"
+
+    for p in (cell_dir, behav_p, start_p, end_p):
+        if not p.exists():
+            raise ChargeCtlError(f"Required power_supply node missing: {p}", EXIT_PRECONDITION)
+
+    try:
+        behav = _parse_active_bracket(behav_p.read_text(encoding="utf-8"))
+        start = int(start_p.read_text(encoding="utf-8").strip())
+        end = int(end_p.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError) as exc:
+        raise ChargeCtlError(f"Failed reading {name} sysfs nodes: {exc}", EXIT_PRECONDITION) from exc
+
+    return CellState(name=name, behaviour=behav, start=start, end=end)
+
+
+def _run_checked(env: RuntimeEnv, argv: list[str], step: str) -> subprocess.CompletedProcess:
+    try:
+        res = env.run_cmd(
+            argv,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT_SECONDS,
+            shell=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ChargeCtlError(f"{step} failed: {exc}", EXIT_FAILED_RESTORED) from exc
+
+    if res.returncode != 0:
+        err_msg = (res.stderr or res.stdout or "").strip()
+        raise ChargeCtlError(f"{step} exited {res.returncode}: {err_msg}", EXIT_FAILED_RESTORED)
+    return res
+
+
+def _get_upower_bool(env: RuntimeEnv, dev: str, prop: str) -> bool:
+    argv = [
+        BIN_GDBUS, "call", "--system",
+        "--dest", "org.freedesktop.UPower",
+        "--object-path", f"/org/freedesktop/UPower/devices/{dev}",
+        "--method", "org.freedesktop.DBus.Properties.Get",
+        "org.freedesktop.UPower.Device",
+        prop,
+    ]
+    res = _run_checked(env, argv, f"UPower get {dev}.{prop}")
+    out = (res.stdout or "").strip()
+    m = re.search(r"\b(true|false)\b", out)
+    if not m:
+        raise ChargeCtlError(f"Unexpected UPower property output for {dev}.{prop}: {out!r}", EXIT_PRECONDITION)
+    return m.group(1) == "true"
+
+
+def read_snapshot(env: RuntimeEnv) -> Snapshot:
+    c0 = _read_cell(env, BATTERIES[0])
+    c1 = _read_cell(env, BATTERIES[1])
+
+    try:
+        u0 = _get_upower_bool(env, UPOWER_DEVICES[0], "ChargeThresholdEnabled")
+        u1 = _get_upower_bool(env, UPOWER_DEVICES[1], "ChargeThresholdEnabled")
+    except ChargeCtlError as exc:
+        raise ChargeCtlError(f"UPower precondition check failed: {exc}", EXIT_PRECONDITION) from exc
+
+    udev_exists = env.udev_rule_path.is_file()
+    udev_content = env.udev_rule_path.read_text(encoding="utf-8") if udev_exists else ""
+
+    behav_exists = env.behav_state_path.is_file()
+    behav_content = env.behav_state_path.read_text(encoding="utf-8") if behav_exists else ""
+
+    return Snapshot(
+        cells=(c0, c1),
+        upower_enabled=(u0, u1),
+        udev_exists=udev_exists,
+        udev_content=udev_content,
+        behav_exists=behav_exists,
+        behav_content=behav_content,
+    )
+
+
+def calculate_plan(mode: str, current: Snapshot) -> Plan:
+    if mode not in VALID_MODES:
+        raise ChargeCtlError(f"Invalid charge mode: {mode}", EXIT_INVALID_ARG)
+
+    target_behav, target_thresholds, target_upower, target_udev = MODE_TARGETS[mode]
+
+    udev_content = format_udev_rule(*target_udev) if target_udev is not None else None
+    needs_udev_change = udev_content is not None and (
+        not current.udev_exists or current.udev_content != udev_content
+    )
+    needs_upower_change = target_upower is not None and any(
+        u != target_upower for u in current.upower_enabled
+    )
+    needs_threshold_change = target_thresholds is not None and any(
+        (c.start, c.end) != target_thresholds for c in current.cells
+    )
+    needs_behaviour_change = any(c.behaviour != target_behav for c in current.cells)
+    expected_persist = f"{target_behav}\n"
+    needs_persist_change = (not current.behav_exists) or (current.behav_content != expected_persist)
+
+    return Plan(
+        mode=mode,
+        behaviour=target_behav,
+        thresholds=target_thresholds,
+        upower_enabled=target_upower,
+        udev_limit=target_udev,
+        udev_content=udev_content,
+        needs_udev_change=needs_udev_change,
+        needs_upower_change=needs_upower_change,
+        needs_threshold_change=needs_threshold_change,
+        needs_behaviour_change=needs_behaviour_change,
+        needs_persist_change=needs_persist_change,
+    )
+
+
+def _atomic_write_file(env: RuntimeEnv, path: Path, content: str, mode: int, dir_mode: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if dir_mode is not None:
+        os.chmod(path.parent, dir_mode)
+        if env.chown_enabled:
+            os.chown(path.parent, 0, 0)
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(content)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.chmod(tmp_path, mode)
+        if env.chown_enabled:
+            os.chown(tmp_path, 0, 0)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def write_udev_limit(env: RuntimeEnv, start: int, end: int) -> None:
+    content = format_udev_rule(start, end)
+    _atomic_write_file(env, env.udev_rule_path, content, 0o644)
+
+
+def reload_charge_rules(env: RuntimeEnv) -> None:
+    _run_checked(env, [BIN_UDEVADM, "control", "--reload-rules"], "udevadm reload-rules")
+    _run_checked(
+        env,
+        [
+            BIN_UDEVADM, "trigger", "--action=change",
+            "--subsystem-match=power_supply",
+            f"--sysname-match={BATTERIES[0]}",
+            f"--sysname-match={BATTERIES[1]}",
+        ],
+        "udevadm trigger bq27z561",
+    )
+    _run_checked(env, [BIN_UDEVADM, "settle", "--timeout=5"], "udevadm settle")
+
+
+def restart_upower(env: RuntimeEnv) -> None:
+    _run_checked(env, [BIN_SYSTEMCTL, "restart", "upower.service"], "systemctl restart upower.service")
+
+
+def wait_for_upower(env: RuntimeEnv, deadline: float) -> None:
+    transient_markers = (
+        "NameHasNoOwner",
+        "UnknownObject",
+        "ServiceUnknown",
+        "NoReply",
+        "Timeout",
+        "Could not connect",
+    )
+    last_err = "timed out waiting for UPower"
+    while True:
+        all_ready = True
+        for dev in UPOWER_DEVICES:
+            argv = [
+                BIN_GDBUS, "call", "--system",
+                "--dest", "org.freedesktop.UPower",
+                "--object-path", f"/org/freedesktop/UPower/devices/{dev}",
+                "--method", "org.freedesktop.DBus.Properties.Get",
+                "org.freedesktop.UPower.Device",
+                "ChargeThresholdSupported",
+            ]
+            try:
+                res = env.run_cmd(
+                    argv,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                    shell=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                last_err = str(exc)
+                all_ready = False
+                break
+
+            if res.returncode == 0 and "true" in (res.stdout or ""):
+                continue
+
+            err_text = (res.stderr or res.stdout or "").strip()
+            last_err = err_text or f"exit {res.returncode}"
+            if res.returncode != 0 and not any(m in err_text for m in transient_markers):
+                raise ChargeCtlError(f"UPower error on {dev}: {last_err}", EXIT_FAILED_RESTORED)
+            all_ready = False
+            break
+
+        if all_ready:
+            return
+        if env.monotonic() >= deadline:
+            raise ChargeCtlError(f"UPower did not become ready before deadline: {last_err}", EXIT_FAILED_RESTORED)
+        env.sleep(0.2)
+
+
+def set_upower_threshold(env: RuntimeEnv, enabled: bool) -> None:
+    val = "true" if enabled else "false"
+    for dev in UPOWER_DEVICES:
+        _run_checked(
+            env,
+            [
+                BIN_GDBUS, "call", "--system",
+                "--dest", "org.freedesktop.UPower",
+                "--object-path", f"/org/freedesktop/UPower/devices/{dev}",
+                "--method", "org.freedesktop.UPower.Device.EnableChargeThreshold",
+                val,
+            ],
+            f"UPower EnableChargeThreshold({dev}, {val})",
+        )
+
+
+def apply_thresholds(env: RuntimeEnv, start: int, end: int) -> None:
+    for name in BATTERIES:
+        # Re-read live values before each cell because both gauges share one charger.
+        live = _read_cell(env, name)
+        if (live.start, live.end) == (start, end):
+            continue
+
+        cell_dir = env.power_supply_root / name
+        sp = cell_dir / "charge_control_start_threshold"
+        ep = cell_dir / "charge_control_end_threshold"
+
+        try:
+            if live.end > start:
+                if live.start != start:
+                    sp.write_text(f"{start}\n", encoding="utf-8")
+                if live.end != end:
+                    ep.write_text(f"{end}\n", encoding="utf-8")
+            else:
+                if live.end != end:
+                    ep.write_text(f"{end}\n", encoding="utf-8")
+                if live.start != start:
+                    sp.write_text(f"{start}\n", encoding="utf-8")
+        except OSError as exc:
+            raise ChargeCtlError(f"Failed writing thresholds on {name}: {exc}", EXIT_FAILED_RESTORED) from exc
+
+        after = _read_cell(env, name)
+        if (after.start, after.end) != (start, end):
+            raise ChargeCtlError(
+                f"Threshold readback mismatch on {name}: got {after.start}/{after.end}, expected {start}/{end}",
+                EXIT_FAILED_RESTORED,
+            )
+
+
+def apply_behaviour(env: RuntimeEnv, behaviour: str) -> None:
+    if behaviour not in {"auto", "inhibit-charge"}:
+        raise ChargeCtlError(f"Invalid charge behaviour: {behaviour}", EXIT_INVALID_ARG)
+    for name in BATTERIES:
+        live = _read_cell(env, name)
+        if live.behaviour == behaviour:
+            continue
+        bp = env.power_supply_root / name / "charge_behaviour"
+        try:
+            bp.write_text(f"{behaviour}\n", encoding="utf-8")
+        except OSError as exc:
+            raise ChargeCtlError(f"Failed writing charge_behaviour on {name}: {exc}", EXIT_FAILED_RESTORED) from exc
+
+
+def persist_behaviour(env: RuntimeEnv, behaviour: str) -> None:
+    if behaviour not in {"auto", "inhibit-charge"}:
+        raise ChargeCtlError(f"Invalid persisted behaviour: {behaviour}", EXIT_INVALID_ARG)
+    _atomic_write_file(env, env.behav_state_path, f"{behaviour}\n", 0o600, dir_mode=0o700)
+
+
+def verify_mode(env: RuntimeEnv, mode: str) -> None:
+    target_behav, target_thresholds, target_upower, _ = MODE_TARGETS[mode]
+    snap = read_snapshot(env)
+    for cell in snap.cells:
+        if cell.behaviour != target_behav:
+            raise ChargeCtlError(
+                f"Verification mismatch on {cell.name}.charge_behaviour: {cell.behaviour} != {target_behav}"
+            )
+        if target_thresholds is not None and (cell.start, cell.end) != target_thresholds:
+            raise ChargeCtlError(
+                f"Verification mismatch on {cell.name} thresholds: {(cell.start, cell.end)} != {target_thresholds}"
+            )
+    if target_upower is not None:
+        for idx, enabled in enumerate(snap.upower_enabled):
+            if enabled != target_upower:
+                raise ChargeCtlError(
+                    f"Verification mismatch on {UPOWER_DEVICES[idx]}.ChargeThresholdEnabled: {enabled} != {target_upower}"
+                )
+    if not snap.behav_exists or snap.behav_content != f"{target_behav}\n":
+        raise ChargeCtlError("Verification mismatch on persisted behaviour state")
+
+
+def _detect_external_behaviour_race(env: RuntimeEnv, before: Snapshot, expected_written: str | None) -> bool:
+    cur_exists = env.behav_state_path.is_file()
+    cur_content = env.behav_state_path.read_text(encoding="utf-8") if cur_exists else ""
+    allowed = {before.behav_content}
+    if expected_written is not None:
+        allowed.add(f"{expected_written}\n")
+    return cur_exists and cur_content not in allowed
+
+
+def restore_snapshot(env: RuntimeEnv, snapshot: Snapshot, udev_touched: bool, written_behaviour: str | None) -> bool:
+    if _detect_external_behaviour_race(env, snapshot, written_behaviour):
+        print(
+            "External charge behaviour modification detected during rollback; refusing to clobber.",
+            file=sys.stderr,
+        )
+        return False
+
+    ok = True
+    try:
+        if udev_touched:
+            if snapshot.udev_exists:
+                _atomic_write_file(env, env.udev_rule_path, snapshot.udev_content, 0o644)
+            else:
+                env.udev_rule_path.unlink(missing_ok=True)
+            reload_charge_rules(env)
+            restart_upower(env)
+            wait_for_upower(env, env.monotonic() + UPOWER_WAIT_SECONDS)
+    except Exception as exc:
+        print(f"Rollback udev/UPower step failed: {exc}", file=sys.stderr)
+        ok = False
+
+    for idx, dev in enumerate(UPOWER_DEVICES):
+        try:
+            val = "true" if snapshot.upower_enabled[idx] else "false"
+            _run_checked(
+                env,
+                [
+                    BIN_GDBUS, "call", "--system",
+                    "--dest", "org.freedesktop.UPower",
+                    "--object-path", f"/org/freedesktop/UPower/devices/{dev}",
+                    "--method", "org.freedesktop.UPower.Device.EnableChargeThreshold",
+                    val,
+                ],
+                f"rollback UPower {dev}",
+            )
+        except Exception as exc:
+            print(f"Rollback UPower state failed for {dev}: {exc}", file=sys.stderr)
+            ok = False
+
+    try:
+        # Restore cell thresholds using snapshot of cell 0 (shared charger) and verify both.
+        apply_thresholds(env, snapshot.cells[0].start, snapshot.cells[0].end)
+    except Exception as exc:
+        print(f"Rollback thresholds failed: {exc}", file=sys.stderr)
+        ok = False
+
+    try:
+        apply_behaviour(env, snapshot.cells[0].behaviour)
+        if snapshot.behav_exists:
+            _atomic_write_file(env, env.behav_state_path, snapshot.behav_content, 0o600, dir_mode=0o700)
+        else:
+            env.behav_state_path.unlink(missing_ok=True)
+    except Exception as exc:
+        print(f"Rollback behaviour failed: {exc}", file=sys.stderr)
+        ok = False
+
+    if not ok:
+        return False
+
+    try:
+        after = read_snapshot(env)
+        return (
+            after.cells == snapshot.cells
+            and after.upower_enabled == snapshot.upower_enabled
+            and after.udev_exists == snapshot.udev_exists
+            and after.udev_content == snapshot.udev_content
+            and after.behav_exists == snapshot.behav_exists
+            and after.behav_content == snapshot.behav_content
+        )
+    except Exception:
+        return False
+
+
+def execute_mode(mode: str, env: RuntimeEnv | None = None) -> int:
+    env = env or RuntimeEnv()
+
+    if mode not in VALID_MODES:
+        print(f"Invalid charge mode. Allowed: {', '.join(sorted(VALID_MODES))}", file=sys.stderr)
+        return EXIT_INVALID_ARG
+
+    if env.geteuid() != 0:
+        print("mipad-charge-ctl must be run as root.", file=sys.stderr)
+        return EXIT_NOT_ROOT
+
+    env.lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_fd = os.open(str(env.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if env.chown_enabled:
+            os.fchown(lock_fd, 0, 0)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Another charge mode operation is already in progress.", file=sys.stderr)
+            return EXIT_LOCK_BUSY
+
+        try:
+            snapshot = read_snapshot(env)
+        except ChargeCtlError as exc:
+            print(str(exc), file=sys.stderr)
+            return exc.exit_code
+
+        plan = calculate_plan(mode, snapshot)
+        if plan.is_noop:
+            return EXIT_OK
+
+        udev_touched = False
+        written_behaviour: str | None = None
+        try:
+            if mode == "inhibit":
+                apply_behaviour(env, "inhibit-charge")
+                written_behaviour = "inhibit-charge"
+                persist_behaviour(env, "inhibit-charge")
+                verify_mode(env, mode)
+                return EXIT_OK
+
+            if plan.needs_udev_change and plan.udev_limit is not None:
+                write_udev_limit(env, *plan.udev_limit)
+                udev_touched = True
+                reload_charge_rules(env)
+                restart_upower(env)
+                wait_for_upower(env, env.monotonic() + UPOWER_WAIT_SECONDS)
+
+            if plan.upower_enabled is not None:
+                set_upower_threshold(env, plan.upower_enabled)
+
+            if plan.thresholds is not None:
+                apply_thresholds(env, *plan.thresholds)
+
+            apply_behaviour(env, plan.behaviour)
+            written_behaviour = plan.behaviour
+            persist_behaviour(env, plan.behaviour)
+            verify_mode(env, mode)
+            return EXIT_OK
+        except Exception as exc:
+            print(f"Failed applying charge mode {mode}: {exc}", file=sys.stderr)
+            restored = restore_snapshot(env, snapshot, udev_touched, written_behaviour)
+            return EXIT_FAILED_RESTORED if restored else EXIT_FAILED_PARTIAL
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lock_fd)
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 1 or argv[0] not in VALID_MODES:
+        print(
+            "Usage: mipad-charge-ctl <conservation|preserve80|inhibit|full>",
+            file=sys.stderr,
+        )
+        return EXIT_INVALID_ARG
+    return execute_mode(argv[0])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

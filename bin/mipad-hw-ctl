@@ -1,169 +1,115 @@
 #!/usr/bin/env python3
-"""Polkit-backed Xiaomi Pad 8 Pro (piano) battery charge policy helper."""
+"""User-space Xiaomi Pad 8 Pro (piano) battery charge policy CLI.
+
+Reads dual-cell bq27z561 sysfs nodes directly and delegates mode changes exclusively
+to the root-owned Polkit helper `/usr/local/libexec/mipad-charge-ctl`.
+"""
 
 from __future__ import annotations
 
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 BATTERIES = ("bq27z561-0", "bq27z561-1")
-VALID_MODES = ("conservation", "preserve80", "inhibit", "full")
-UDEV_RULE = Path("/etc/udev/rules.d/80-piano-charge-limit.rules")
-BEHAV_STATE = Path("/var/lib/tablet-charge/behaviour")
+VALID_MODES = frozenset({"conservation", "preserve80", "inhibit", "full"})
+POWER_SUPPLY_ROOT = Path("/sys/class/power_supply")
+HELPER_PATH = Path("/usr/local/libexec/mipad-charge-ctl")
+PKEXEC_PATH = "/usr/bin/pkexec"
 
 
-def _read_text(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8").strip()
-    except OSError:
-        return ""
-
-
-def _read_int(path: Path) -> int | None:
-    try:
-        return int(_read_text(path))
-    except ValueError:
-        return None
-
-
-def _active_bracket(raw: str, default: str) -> str:
+def _active_bracket(raw: str) -> str | None:
     for tok in raw.split():
         if tok.startswith("[") and tok.endswith("]"):
             return tok[1:-1]
-    return default
+    stripped = raw.strip()
+    if stripped in {"auto", "inhibit-charge"}:
+        return stripped
+    return None
 
 
-def _bat_dirs() -> list[Path]:
-    root = Path("/sys/class/power_supply")
-    return [root / b for b in BATTERIES if (root / b).is_dir()]
+def _read_cell(root: Path, name: str) -> tuple[str, int, int]:
+    cell_dir = root / name
+    if not cell_dir.is_dir():
+        raise RuntimeError(f"Battery sysfs directory missing: {cell_dir}")
+    behav_raw = (cell_dir / "charge_behaviour").read_text(encoding="utf-8")
+    behav = _active_bracket(behav_raw)
+    if behav is None:
+        raise RuntimeError(f"Unrecognized charge_behaviour on {name}: {behav_raw.strip()!r}")
+    start = int((cell_dir / "charge_control_start_threshold").read_text(encoding="utf-8").strip())
+    end = int((cell_dir / "charge_control_end_threshold").read_text(encoding="utf-8").strip())
+    return behav, start, end
 
 
-def current_mode() -> str:
-    dirs = _bat_dirs()
-    if not dirs:
-        return "full"
-    d = dirs[0]
-    behav = _active_bracket(_read_text(d / "charge_behaviour"), "auto")
+def read_mode(root: Path = POWER_SUPPLY_ROOT) -> tuple[str | None, str | None]:
+    try:
+        c0 = _read_cell(root, BATTERIES[0])
+        c1 = _read_cell(root, BATTERIES[1])
+    except (OSError, ValueError, RuntimeError) as exc:
+        return None, str(exc)
+
+    if c0[0] != c1[0]:
+        return None, f"Dual-cell behaviour mismatch: {BATTERIES[0]}={c0[0]}, {BATTERIES[1]}={c1[0]}"
+
+    behav = c0[0]
     if behav == "inhibit-charge":
-        return "inhibit"
-    end_th = _read_int(d / "charge_control_end_threshold")
-    if end_th is None or end_th >= 100:
-        return "full"
-    if end_th <= 85:
-        return "preserve80"
-    return "conservation"
+        return "inhibit", None
 
+    if behav != "auto":
+        return None, f"Unsupported charge_behaviour state: {behav}"
 
-def _set_upower_threshold(enabled: bool) -> None:
-    val = "true" if enabled else "false"
-    for b in ("battery_bq27z561_0", "battery_bq27z561_1"):
-        subprocess.run(
-            [
-                "gdbus", "call", "--system",
-                "--dest", "org.freedesktop.UPower",
-                "--object-path", f"/org/freedesktop/UPower/devices/{b}",
-                "--method", "org.freedesktop.UPower.Device.EnableChargeThreshold",
-                val,
-            ],
-            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    if (c0[1], c0[2]) != (c1[1], c1[2]):
+        return None, (
+            f"Dual-cell threshold mismatch: {BATTERIES[0]}={c0[1]}/{c0[2]}, "
+            f"{BATTERIES[1]}={c1[1]}/{c1[2]}"
         )
 
+    pair = (c0[1], c0[2])
+    if pair == (93, 98):
+        return "conservation", None
+    if pair == (75, 80):
+        return "preserve80", None
+    if pair == (0, 100):
+        return "full", None
 
-def _write_udev_limit(start: int, end: int) -> None:
-    UDEV_RULE.parent.mkdir(parents=True, exist_ok=True)
-    UDEV_RULE.write_text(
-        "# Local override of /usr/lib/udev/rules.d/80-piano-charge-limit.rules\n"
-        f'ACTION=="add|change", SUBSYSTEM=="power_supply", KERNEL=="bq27z561-[01]", '
-        f'TEST=="charge_control_start_threshold", TEST=="charge_control_end_threshold", '
-        f'ENV{{CHARGE_LIMIT}}="{start},{end}"\n',
-        encoding="utf-8",
-    )
-    subprocess.run(["udevadm", "control", "--reload-rules"], check=False)
-    subprocess.run(["udevadm", "trigger", "-s", "power_supply"], check=False)
-    # Restart upower so it reloads the updated udev CHARGE_LIMIT immediately
-    subprocess.run(["systemctl", "restart", "upower.service"], check=False)
-    time.sleep(0.8)
+    return None, f"Unknown dual-cell threshold pair: {pair[0]}/{pair[1]}"
 
 
-def _apply_thresholds(start: int, end: int) -> None:
-    for d in _bat_dirs():
-        sp = d / "charge_control_start_threshold"
-        ep = d / "charge_control_end_threshold"
-        cur_end = _read_int(ep) or 100
-        if cur_end > start:
-            sp.write_text(f"{start}\n", encoding="utf-8")
-            ep.write_text(f"{end}\n", encoding="utf-8")
-        else:
-            ep.write_text(f"{end}\n", encoding="utf-8")
-            sp.write_text(f"{start}\n", encoding="utf-8")
-
-
-def _apply_behaviour(behav: str) -> None:
-    for d in _bat_dirs():
-        bp = d / "charge_behaviour"
-        if bp.exists():
-            bp.write_text(f"{behav}\n", encoding="utf-8")
-    BEHAV_STATE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = BEHAV_STATE.with_suffix(".tmp")
-    tmp.write_text(f"{behav}\n", encoding="utf-8")
-    tmp.replace(BEHAV_STATE)
-
-
-def apply_root(mode: str) -> int:
+def set_mode(
+    mode: str,
+    *,
+    helper_path: Path = HELPER_PATH,
+    pkexec_path: str = PKEXEC_PATH,
+    runner=subprocess.run,
+) -> int:
     if mode not in VALID_MODES:
         print(f"Invalid charge mode: {mode!r}", file=sys.stderr)
         return 2
-    try:
-        if mode == "inhibit":
-            _apply_behaviour("inhibit-charge")
-            return 0
-        _apply_behaviour("auto")
-        if mode == "full":
-            _set_upower_threshold(False)
-            _apply_thresholds(0, 100)
-            return 0
-        if mode == "preserve80":
-            _write_udev_limit(75, 80)
-            _set_upower_threshold(True)
-            _apply_thresholds(75, 80)
-            return 0
-        # conservation (93%-98% matching ThinkPad)
-        _write_udev_limit(93, 98)
-        _set_upower_threshold(True)
-        _apply_thresholds(93, 98)
-        return 0
-    except OSError as exc:
-        print(f"Failed to update MiPad charge policy: {exc}", file=sys.stderr)
-        return 1
 
+    if not helper_path.is_file() or not os.access(helper_path, os.X_OK):
+        print(
+            f"MiPad charge helper is not installed at {helper_path}. "
+            "Install MyMiPad/system/usr/local/libexec/mipad-charge-ctl and its Polkit policy/rules as root.",
+            file=sys.stderr,
+        )
+        return 4
 
-def elevate(*args: str) -> int:
-    cmd = [sys.executable, str(Path(__file__).resolve()), *args]
-    if os.geteuid() == 0:
-        return apply_root(args[1]) if len(args) == 2 and args[0] == "--apply-charge-root" else 2
-    for helper in ("run0", "pkexec"):
-        if subprocess.run(["which", helper], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
-            prefix = [helper, "--pipe"] if helper == "run0" else [helper]
-            return subprocess.run([*prefix, *cmd]).returncode
-    return subprocess.run(["sudo", *cmd]).returncode
+    return runner([pkexec_path, str(helper_path), mode]).returncode
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) == 2 and argv[0] == "--apply-charge-root":
-        return apply_root(argv[1])
     if len(argv) >= 2 and argv[0] == "charge-mode":
-        if argv[1] == "get":
-            print(current_mode())
+        if argv[1] == "get" and len(argv) == 2:
+            mode, err = read_mode()
+            if err is not None or mode is None:
+                print(err or "Unable to determine charge mode", file=sys.stderr)
+                return 1
+            print(mode)
             return 0
         if argv[1] == "set" and len(argv) == 3:
-            mode = argv[2]
-            if mode not in VALID_MODES:
-                print(f"Invalid charge mode: {mode!r}", file=sys.stderr)
-                return 2
-            return elevate("--apply-charge-root", mode)
+            return set_mode(argv[2])
+
     print(
         "Usage:\n"
         "  mipad-hw-ctl charge-mode get\n"

@@ -1,0 +1,15 @@
+polkit.addRule(function(action, subject) {
+    if (action.id !== "io.github.stream29.mipad.charge.set")
+        return;
+
+    if (action.lookup("program") !== "/usr/local/libexec/mipad-charge-ctl" ||
+        action.lookup("user") !== "root")
+        return polkit.Result.NO;
+
+    if (subject.local &&
+        subject.active &&
+        subject.isInGroup("sudo"))
+        return polkit.Result.YES;
+
+    return polkit.Result.NO;
+});

@@ -1,0 +1,499 @@
+#!/usr/bin/env python3
+"""User-space installer, switcher, rollback, and settings bridge for Piano OSK."""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+PIANO_UUID = "piano-osk@device-management"
+OLD_KIMPANEL = "kimpanel@kde.org"
+OLD_OSK = "osk-tablet@tablet-linux"
+MANAGED_UUIDS = (PIANO_UUID, OLD_KIMPANEL, OLD_OSK)
+
+SCHEMA_ID = "org.gnome.shell.extensions.piano-osk"
+EXT_ROOT = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))) / "gnome-shell/extensions"
+EXT_DIR = EXT_ROOT / PIANO_UUID
+SCHEMA_DIR = EXT_DIR / "schemas"
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "piano-osk"
+BACKUP_FILE = STATE_DIR / "switch-backup.json"
+
+BOOL_KEYS = frozenset({
+    "number-row",
+    "split-landscape",
+    "space-cursor",
+    "key-preview",
+    "clipboard-history",
+    "show-indicator",
+    "floating-vertical",
+})
+
+INT_KEYS = frozenset({
+    "height-landscape",
+    "height-portrait",
+    "space-hold-ms",
+    "space-step-px",
+    "candidate-font-size",
+})
+
+SCHEMA_KEYS = BOOL_KEYS | INT_KEYS
+
+# GNOME Shell ExtensionState enum values
+STATE_ACTIVE = 1
+STATE_INITIALIZED = 2
+STATE_ERROR = 3
+STATE_OUT_OF_DATE = 4
+STATE_DOWNLOADING = 5
+STATE_INITIALIZING = 6
+STATE_DEACTIVATING = 7
+STATE_ACTIVATING = 8
+
+
+def _run(argv: list[str], *, timeout: float = 10.0) -> subprocess.CompletedProcess:
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def _gsettings_get_strv(key: str) -> list[str]:
+    res = _run(["gsettings", "get", "org.gnome.shell", key])
+    if res.returncode != 0:
+        raise RuntimeError(f"gsettings get {key} failed: {res.stderr.strip()}")
+    raw = res.stdout.strip()
+    if raw.startswith("@as "):
+        raw = raw[4:].strip()
+    val = ast.literal_eval(raw)
+    if not isinstance(val, list):
+        raise RuntimeError(f"Unexpected strv for {key}: {raw!r}")
+    return [str(x) for x in val]
+
+
+def _gsettings_set_strv(key: str, values: list[str]) -> None:
+    deduped = list(dict.fromkeys(values))
+    literal = "[" + ", ".join(f"'{v}'" for v in deduped) + "]"
+    res = _run(["gsettings", "set", "org.gnome.shell", key, literal])
+    if res.returncode != 0:
+        raise RuntimeError(f"gsettings set {key} failed: {res.stderr.strip()}")
+
+
+def _get_extension_info(uuid: str) -> dict | None:
+    """Query GNOME Shell over D-Bus; returns None if Shell is unreachable, {} if unknown UUID."""
+    res = _run([
+        "gdbus", "call", "--session",
+        "--dest", "org.gnome.Shell",
+        "--object-path", "/org/gnome/Shell",
+        "--method", "org.gnome.Shell.Extensions.GetExtensionInfo",
+        uuid,
+    ], timeout=4.0)
+    if res.returncode != 0:
+        return None
+    out = res.stdout.strip()
+    if out in {"(@a{sv} {},)", "({},)"}:
+        return {}
+    info: dict[str, object] = {}
+    state_m = re.search(r"'state': <(?:double |uint32 |int32 )?([0-9]+)(?:\.0)?>", out)
+    if state_m:
+        info["state"] = int(state_m.group(1))
+    can_m = re.search(r"'canChange': <(true|false)>", out)
+    if can_m:
+        info["canChange"] = can_m.group(1) == "true"
+    err_m = re.search(r"'error': <'([^']*)'>", out)
+    if err_m:
+        info["error"] = err_m.group(1)
+    return info
+
+
+def _dbus_name_has_owner(name: str) -> bool | None:
+    res = _run([
+        "gdbus", "call", "--session",
+        "--dest", "org.freedesktop.DBus",
+        "--object-path", "/org/freedesktop/DBus",
+        "--method", "org.freedesktop.DBus.NameHasOwner",
+        name,
+    ], timeout=3.0)
+    if res.returncode != 0:
+        return None
+    return "true" in res.stdout
+
+
+def _dbus_impanel_introspect_ok() -> bool:
+    res = _run([
+        "gdbus", "introspect", "--session",
+        "--dest", "org.kde.impanel",
+        "--object-path", "/org/kde/impanel",
+    ], timeout=3.0)
+    if res.returncode != 0:
+        return False
+    return "interface org.kde.impanel {" in res.stdout and "interface org.kde.impanel2 {" in res.stdout
+
+
+def _fcitx_current_ui() -> str | None:
+    if not _dbus_name_has_owner("org.fcitx.Fcitx5"):
+        return None
+    res = _run([
+        "gdbus", "call", "--session",
+        "--dest", "org.fcitx.Fcitx5",
+        "--object-path", "/controller",
+        "--method", "org.fcitx.Fcitx.Controller1.CurrentUI",
+    ], timeout=3.0)
+    if res.returncode != 0:
+        return None
+    m = re.search(r"'([^']*)'", res.stdout)
+    return m.group(1) if m else None
+
+
+def _wait_until(predicate, timeout_s: float = 5.0, interval_s: float = 0.15) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while True:
+        if predicate():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval_s)
+
+
+def _update_managed_lists(*, enable_uuids: tuple[str, ...], disable_uuids: tuple[str, ...]) -> None:
+    enabled = _gsettings_get_strv("enabled-extensions")
+    disabled = _gsettings_get_strv("disabled-extensions")
+
+    for u in disable_uuids:
+        enabled = [x for x in enabled if x != u]
+        if u not in disabled:
+            disabled.append(u)
+
+    for u in enable_uuids:
+        disabled = [x for x in disabled if x != u]
+        if u not in enabled:
+            enabled.append(u)
+
+    _gsettings_set_strv("disabled-extensions", disabled)
+    _gsettings_set_strv("enabled-extensions", enabled)
+
+
+def _save_backup() -> dict:
+    enabled = _gsettings_get_strv("enabled-extensions")
+    disabled = _gsettings_get_strv("disabled-extensions")
+    snap = {
+        "enabled": {u: (u in enabled) for u in MANAGED_UUIDS},
+        "disabled": {u: (u in disabled) for u in MANAGED_UUIDS},
+    }
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    BACKUP_FILE.write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
+    return snap
+
+
+def _restore_membership(snap: dict) -> None:
+    enabled = _gsettings_get_strv("enabled-extensions")
+    disabled = _gsettings_get_strv("disabled-extensions")
+    for u in MANAGED_UUIDS:
+        enabled = [x for x in enabled if x != u]
+        disabled = [x for x in disabled if x != u]
+        if snap.get("enabled", {}).get(u):
+            enabled.append(u)
+        if snap.get("disabled", {}).get(u):
+            disabled.append(u)
+    _gsettings_set_strv("disabled-extensions", disabled)
+    _gsettings_set_strv("enabled-extensions", enabled)
+
+
+def _find_source_dir(explicit: str | None) -> Path:
+    candidates = []
+    if explicit:
+        candidates.append(Path(explicit))
+    script_repo = Path(__file__).resolve().parent.parent
+    candidates.extend([
+        script_repo / "piano-osk",
+        Path.home() / "ACodeSpace/push/MyMiPad/piano-osk",
+        Path.home() / "ACodeSpace/fork/piano-osk",
+    ])
+    for cand in candidates:
+        if (cand / "extension/metadata.json").is_file():
+            return cand
+    raise RuntimeError(
+        "Could not locate piano-osk source directory (expected extension/metadata.json)."
+    )
+
+
+def cmd_install(source_arg: str | None = None) -> int:
+    src = _find_source_dir(source_arg)
+    EXT_ROOT.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=f".{PIANO_UUID}.stage.", dir=str(EXT_ROOT)))
+    backup: Path | None = None
+    try:
+        shutil.copytree(src / "extension", stage, dirs_exist_ok=True)
+        for doc in ("COPYING", "NOTICE"):
+            if (src / doc).is_file():
+                shutil.copy2(src / doc, stage / doc)
+        compiled = stage / "schemas/gschemas.compiled"
+        compiled.unlink(missing_ok=True)
+
+        res = _run(["glib-compile-schemas", "--strict", str(stage / "schemas")])
+        if res.returncode != 0:
+            raise RuntimeError(f"glib-compile-schemas failed: {res.stderr.strip()}")
+
+        if EXT_DIR.exists() or EXT_DIR.is_symlink():
+            backup = EXT_ROOT / f"{PIANO_UUID}.old.{os.getpid()}"
+            EXT_DIR.rename(backup)
+
+        stage.rename(EXT_DIR)
+        if backup and backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
+        print(f"Installed {PIANO_UUID} -> {EXT_DIR}")
+        return 0
+    except Exception as exc:
+        print(f"Install failed: {exc}", file=sys.stderr)
+        shutil.rmtree(stage, ignore_errors=True)
+        if backup and backup.exists() and not EXT_DIR.exists():
+            backup.rename(EXT_DIR)
+        return 1
+
+
+def cmd_active() -> int:
+    info = _get_extension_info(PIANO_UUID)
+    if info is not None:
+        return 0 if info.get("state") == STATE_ACTIVE else 1
+    try:
+        enabled = _gsettings_get_strv("enabled-extensions")
+        disabled = _gsettings_get_strv("disabled-extensions")
+        return 0 if (PIANO_UUID in enabled and PIANO_UUID not in disabled) else 1
+    except RuntimeError:
+        return 1
+
+
+def cmd_enable(stage_for_relogin: bool = False) -> int:
+    if not (EXT_DIR / "metadata.json").is_file() or not (SCHEMA_DIR / "gschemas.compiled").is_file():
+        print(f"{PIANO_UUID} is not installed or schemas are not compiled in {EXT_DIR}.", file=sys.stderr)
+        return 4
+
+    piano_info = _get_extension_info(PIANO_UUID)
+
+    # GNOME Shell reachable, but has not scanned the newly installed user extension directory yet.
+    if piano_info is not None and not piano_info:
+        if not stage_for_relogin:
+            print(
+                f"GNOME Shell has not scanned {PIANO_UUID} yet. "
+                "Log out and log back in first, or run `piano-osk-ctl enable --stage-for-relogin` "
+                "to configure GSettings for automatic activation on next login.",
+                file=sys.stderr,
+            )
+            return 1
+        _save_backup()
+        _update_managed_lists(
+            enable_uuids=(PIANO_UUID,),
+            disable_uuids=(OLD_KIMPANEL, OLD_OSK),
+        )
+        print(
+            f"Staged {PIANO_UUID} in GSettings (disabled {OLD_KIMPANEL} and {OLD_OSK}); "
+            "it will activate automatically on next login."
+        )
+        return 0
+
+    # No live GNOME Shell session (e.g. headless / SSH without Shell D-Bus).
+    if piano_info is None:
+        _save_backup()
+        _update_managed_lists(
+            enable_uuids=(PIANO_UUID,),
+            disable_uuids=(OLD_KIMPANEL, OLD_OSK),
+        )
+        print(f"Configured GSettings for {PIANO_UUID} (GNOME Shell D-Bus not reachable).")
+        return 0
+
+    # Live GNOME Shell recognizes piano-osk@device-management -> perform full verified switch.
+    backup = _save_backup()
+    try:
+        _run(["gnome-extensions", "disable", OLD_OSK])
+        _run(["gnome-extensions", "disable", OLD_KIMPANEL])
+        _update_managed_lists(enable_uuids=(), disable_uuids=(OLD_KIMPANEL, OLD_OSK))
+
+        def old_inactive() -> bool:
+            for u in (OLD_OSK, OLD_KIMPANEL):
+                st = (_get_extension_info(u) or {}).get("state")
+                if st in {STATE_ACTIVE, STATE_DEACTIVATING, STATE_ACTIVATING}:
+                    return False
+            return (
+                _dbus_name_has_owner("org.kde.impanel") is False
+                and _dbus_name_has_owner("org.fcitx.GnomeHelper") is False
+            )
+
+        if not _wait_until(old_inactive, timeout_s=5.0):
+            raise RuntimeError("Timed out waiting for old extensions / D-Bus names to release.")
+
+        _update_managed_lists(enable_uuids=(PIANO_UUID,), disable_uuids=(OLD_KIMPANEL, OLD_OSK))
+        _run(["gnome-extensions", "enable", PIANO_UUID])
+
+        def piano_ready() -> bool:
+            st = (_get_extension_info(PIANO_UUID) or {}).get("state")
+            if st != STATE_ACTIVE:
+                return False
+            if not _dbus_impanel_introspect_ok():
+                return False
+            ui = _fcitx_current_ui()
+            return ui is None or ui == "kimpanel"
+
+        if not _wait_until(piano_ready, timeout_s=5.0):
+            info_now = _get_extension_info(PIANO_UUID)
+            raise RuntimeError(f"{PIANO_UUID} failed activation verification: {info_now}")
+
+        print(f"Enabled and verified {PIANO_UUID} (ACTIVE, impanel+impanel2 exported).")
+        return 0
+    except Exception as exc:
+        print(f"Switch failed ({exc}); rolling back managed extension membership...", file=sys.stderr)
+        _run(["gnome-extensions", "disable", PIANO_UUID])
+        _restore_membership(backup)
+        for u in (OLD_KIMPANEL, OLD_OSK):
+            if backup["enabled"].get(u) and not backup["disabled"].get(u):
+                _run(["gnome-extensions", "enable", u])
+        return 1
+
+
+def cmd_rollback() -> int:
+    shell_up = _get_extension_info(OLD_KIMPANEL) is not None
+    if shell_up:
+        _run(["gnome-extensions", "disable", PIANO_UUID])
+    _update_managed_lists(enable_uuids=(), disable_uuids=(PIANO_UUID,))
+
+    if shell_up:
+        _wait_until(
+            lambda: ((_get_extension_info(PIANO_UUID) or {}).get("state") != STATE_ACTIVE)
+            and (_dbus_name_has_owner("org.kde.impanel") is False),
+            timeout_s=5.0,
+        )
+
+    _update_managed_lists(
+        enable_uuids=(OLD_KIMPANEL, OLD_OSK),
+        disable_uuids=(PIANO_UUID,),
+    )
+    if shell_up:
+        _run(["gnome-extensions", "enable", OLD_KIMPANEL])
+        _run(["gnome-extensions", "enable", OLD_OSK])
+
+        ok = _wait_until(
+            lambda: (_get_extension_info(OLD_KIMPANEL) or {}).get("state") == STATE_ACTIVE
+            and (_get_extension_info(OLD_OSK) or {}).get("state") == STATE_ACTIVE,
+            timeout_s=5.0,
+        )
+        if not ok:
+            print("Rollback completed in GSettings, but live verification did not confirm both ACTIVE.", file=sys.stderr)
+            return 1
+
+    print(f"Rolled back to {OLD_KIMPANEL} + {OLD_OSK}.")
+    return 0
+
+
+def _ensure_schema_dir() -> None:
+    if not (SCHEMA_DIR / "gschemas.compiled").is_file():
+        raise RuntimeError(f"Compiled schema missing at {SCHEMA_DIR / 'gschemas.compiled'}")
+
+
+def cmd_get(key: str) -> int:
+    if key not in SCHEMA_KEYS:
+        print(f"Unknown Piano OSK setting key: {key}", file=sys.stderr)
+        return 2
+    _ensure_schema_dir()
+    res = _run(["gsettings", "--schemadir", str(SCHEMA_DIR), "get", SCHEMA_ID, key])
+    if res.returncode != 0:
+        print(res.stderr.strip(), file=sys.stderr)
+        return res.returncode
+    print(res.stdout.strip().strip("'"))
+    return 0
+
+
+def cmd_check(key: str) -> int:
+    if key not in BOOL_KEYS:
+        print(f"Unknown Piano OSK boolean setting key: {key}", file=sys.stderr)
+        return 2
+    _ensure_schema_dir()
+    res = _run(["gsettings", "--schemadir", str(SCHEMA_DIR), "get", SCHEMA_ID, key])
+    if res.returncode != 0:
+        return 1
+    return 0 if res.stdout.strip() == "true" else 1
+
+
+def cmd_set(key: str, value: str) -> int:
+    if key not in SCHEMA_KEYS:
+        print(f"Unknown Piano OSK setting key: {key}", file=sys.stderr)
+        return 2
+    _ensure_schema_dir()
+    res = _run(["gsettings", "--schemadir", str(SCHEMA_DIR), "set", SCHEMA_ID, key, value])
+    if res.returncode != 0:
+        print(res.stderr.strip(), file=sys.stderr)
+        return res.returncode
+    return 0
+
+
+def cmd_status() -> int:
+    enabled = []
+    disabled = []
+    try:
+        enabled = _gsettings_get_strv("enabled-extensions")
+        disabled = _gsettings_get_strv("disabled-extensions")
+    except RuntimeError:
+        pass
+    data = {
+        "installed": (EXT_DIR / "metadata.json").is_file(),
+        "schema_compiled": (SCHEMA_DIR / "gschemas.compiled").is_file(),
+        "extensions": {u: _get_extension_info(u) for u in MANAGED_UUIDS},
+        "gsettings": {
+            "enabled": [u for u in MANAGED_UUIDS if u in enabled],
+            "disabled": [u for u in MANAGED_UUIDS if u in disabled],
+        },
+        "impanel_owned": _dbus_name_has_owner("org.kde.impanel"),
+        "impanel_introspect_ok": _dbus_impanel_introspect_ok(),
+        "fcitx_current_ui": _fcitx_current_ui(),
+    }
+    print(json.dumps(data, indent=2))
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        print(
+            "Usage:\n"
+            "  piano-osk-ctl active\n"
+            "  piano-osk-ctl status\n"
+            "  piano-osk-ctl install [source-dir]\n"
+            "  piano-osk-ctl enable [--stage-for-relogin]\n"
+            "  piano-osk-ctl rollback\n"
+            "  piano-osk-ctl get <key>\n"
+            "  piano-osk-ctl check <boolean-key>\n"
+            "  piano-osk-ctl set <key> <value>\n",
+            file=sys.stderr,
+        )
+        return 2
+
+    cmd = argv[0]
+    try:
+        if cmd == "active" and len(argv) == 1:
+            return cmd_active()
+        if cmd == "status" and len(argv) == 1:
+            return cmd_status()
+        if cmd == "install" and len(argv) in {1, 2}:
+            return cmd_install(argv[1] if len(argv) == 2 else None)
+        if cmd == "enable" and len(argv) in {1, 2}:
+            if len(argv) == 2 and argv[1] != "--stage-for-relogin":
+                return 2
+            return cmd_enable(stage_for_relogin=(len(argv) == 2))
+        if cmd == "rollback" and len(argv) == 1:
+            return cmd_rollback()
+        if cmd == "get" and len(argv) == 2:
+            return cmd_get(argv[1])
+        if cmd == "check" and len(argv) == 2:
+            return cmd_check(argv[1])
+        if cmd == "set" and len(argv) == 3:
+            return cmd_set(argv[1], argv[2])
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    print(f"Invalid arguments: {argv!r}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

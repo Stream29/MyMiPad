@@ -1,0 +1,217 @@
+# Declarative Piano OSK keyboard & Fcitx input method settings for Xiaomi Pad 8 Pro (piano).
+
+[[pages]]
+id = "keyboard"
+title = "Keyboard & Input"
+icon = "input-keyboard-symbolic"
+order = 15
+
+[[pages.groups]]
+id = "piano-osk"
+title = "Piano OSK"
+order = 10
+
+[[pages.groups.items]]
+id = "piano-osk-enabled"
+type = "switch"
+title = "Piano OSK"
+subtitle = "Unified tablet keyboard and Fcitx candidate panel (disabling restores kimpanel + osk-tablet)"
+icon = "input-keyboard-symbolic"
+order = 10
+check = ["/home/stream/.local/bin/piano-osk-ctl", "active"]
+turn_on = ["/home/stream/.local/bin/piano-osk-ctl", "enable"]
+turn_off = ["/home/stream/.local/bin/piano-osk-ctl", "rollback"]
+
+[[pages.groups.items]]
+id = "piano-osk-number-row"
+type = "switch"
+title = "Number Row"
+subtitle = "Dedicated 1–0 row on default and shift layers (excludes PIN/digits layouts)"
+icon = "accessories-calculator-symbolic"
+order = 20
+check = ["/home/stream/.local/bin/piano-osk-ctl", "check", "number-row"]
+turn_on = ["/home/stream/.local/bin/piano-osk-ctl", "set", "number-row", "true"]
+turn_off = ["/home/stream/.local/bin/piano-osk-ctl", "set", "number-row", "false"]
+
+[[pages.groups.items]]
+id = "piano-osk-split-landscape"
+type = "switch"
+title = "Landscape Split Keyboard"
+subtitle = "Two-thumb split layout with dual spacebars in landscape (portrait stays full width)"
+icon = "view-dual-symbolic"
+order = 30
+check = ["/home/stream/.local/bin/piano-osk-ctl", "check", "split-landscape"]
+turn_on = ["/home/stream/.local/bin/piano-osk-ctl", "set", "split-landscape", "true"]
+turn_off = ["/home/stream/.local/bin/piano-osk-ctl", "set", "split-landscape", "false"]
+
+[[pages.groups]]
+id = "keyboard-height"
+title = "Keyboard Height"
+order = 20
+
+[[pages.groups.items]]
+id = "piano-osk-height-landscape"
+type = "choice"
+title = "Landscape Height"
+subtitle = "Percentage of logical monitor height in landscape orientation"
+icon = "view-fullscreen-symbolic"
+order = 10
+get = ["/home/stream/.local/bin/piano-osk-ctl", "get", "height-landscape"]
+set = ["/home/stream/.local/bin/piano-osk-ctl", "set", "height-landscape", "{value}"]
+options = [
+  { value = "25", label = "25%" },
+  { value = "30", label = "30%" },
+  { value = "33", label = "33%" },
+  { value = "35", label = "35%" },
+  { value = "38", label = "38% (Default)" },
+  { value = "40", label = "40%" },
+  { value = "45", label = "45%" },
+  { value = "50", label = "50%" },
+]
+
+[[pages.groups.items]]
+id = "piano-osk-height-portrait"
+type = "choice"
+title = "Portrait Height"
+subtitle = "Percentage of logical monitor height in portrait orientation"
+icon = "phone-symbolic"
+order = 20
+get = ["/home/stream/.local/bin/piano-osk-ctl", "get", "height-portrait"]
+set = ["/home/stream/.local/bin/piano-osk-ctl", "set", "height-portrait", "{value}"]
+options = [
+  { value = "20", label = "20%" },
+  { value = "25", label = "25%" },
+  { value = "28", label = "28%" },
+  { value = "30", label = "30% (Default)" },
+  { value = "33", label = "33%" },
+  { value = "35", label = "35%" },
+  { value = "40", label = "40%" },
+  { value = "45", label = "45%" },
+]
+
+[[pages.groups]]
+id = "touch-interaction"
+title = "Touch Interaction"
+order = 30
+
+[[pages.groups.items]]
+id = "piano-osk-key-preview"
+type = "switch"
+title = "Key Magnification Preview"
+subtitle = "Show an enlarged character bubble above touched keys (automatically suppressed on reported password/PIN inputs)"
+icon = "zoom-in-symbolic"
+order = 10
+check = ["/home/stream/.local/bin/piano-osk-ctl", "check", "key-preview"]
+turn_on = ["/home/stream/.local/bin/piano-osk-ctl", "set", "key-preview", "true"]
+turn_off = ["/home/stream/.local/bin/piano-osk-ctl", "set", "key-preview", "false"]
+
+[[pages.groups.items]]
+id = "piano-osk-space-cursor"
+type = "switch"
+title = "Spacebar Swipe Cursor"
+subtitle = "Hold or swipe horizontally on the spacebar to move the text cursor (yields to Rime preedit)"
+icon = "go-jump-symbolic"
+order = 20
+check = ["/home/stream/.local/bin/piano-osk-ctl", "check", "space-cursor"]
+turn_on = ["/home/stream/.local/bin/piano-osk-ctl", "set", "space-cursor", "true"]
+turn_off = ["/home/stream/.local/bin/piano-osk-ctl", "set", "space-cursor", "false"]
+
+[[pages.groups.items]]
+id = "piano-osk-space-hold-ms"
+type = "choice"
+title = "Spacebar Hold Threshold"
+subtitle = "Long-press duration before entering horizontal cursor swipe mode"
+icon = "preferences-system-time-symbolic"
+order = 30
+get = ["/home/stream/.local/bin/piano-osk-ctl", "get", "space-hold-ms"]
+set = ["/home/stream/.local/bin/piano-osk-ctl", "set", "space-hold-ms", "{value}"]
+options = [
+  { value = "300", label = "300 ms" },
+  { value = "350", label = "350 ms" },
+  { value = "400", label = "400 ms (Default)" },
+  { value = "450", label = "450 ms" },
+  { value = "500", label = "500 ms" },
+  { value = "600", label = "600 ms" },
+]
+
+[[pages.groups.items]]
+id = "piano-osk-space-step-px"
+type = "choice"
+title = "Spacebar Swipe Step"
+subtitle = "Logical horizontal pixels per cursor movement step"
+icon = "view-continuous-symbolic"
+order = 40
+get = ["/home/stream/.local/bin/piano-osk-ctl", "get", "space-step-px"]
+set = ["/home/stream/.local/bin/piano-osk-ctl", "set", "space-step-px", "{value}"]
+options = [
+  { value = "8", label = "8 px (Fast)" },
+  { value = "10", label = "10 px" },
+  { value = "12", label = "12 px" },
+  { value = "14", label = "14 px (Default)" },
+  { value = "16", label = "16 px" },
+  { value = "20", label = "20 px" },
+  { value = "24", label = "24 px" },
+  { value = "32", label = "32 px (Slow)" },
+]
+
+[[pages.groups]]
+id = "input-method"
+title = "Input Method"
+order = 40
+
+[[pages.groups.items]]
+id = "piano-osk-show-indicator"
+type = "switch"
+title = "Top Bar Input Method Indicator"
+subtitle = "Display Fcitx input method status and property menu in the GNOME Shell top bar"
+icon = "preferences-desktop-locale-symbolic"
+order = 10
+check = ["/home/stream/.local/bin/piano-osk-ctl", "check", "show-indicator"]
+turn_on = ["/home/stream/.local/bin/piano-osk-ctl", "set", "show-indicator", "true"]
+turn_off = ["/home/stream/.local/bin/piano-osk-ctl", "set", "show-indicator", "false"]
+
+[[pages.groups.items]]
+id = "piano-osk-candidate-font-size"
+type = "choice"
+title = "Touch Candidate Font Size"
+subtitle = "Font size in points for Fcitx candidates docked in the keyboard top bar"
+icon = "preferences-desktop-font-symbolic"
+order = 20
+get = ["/home/stream/.local/bin/piano-osk-ctl", "get", "candidate-font-size"]
+set = ["/home/stream/.local/bin/piano-osk-ctl", "set", "candidate-font-size", "{value}"]
+options = [
+  { value = "14", label = "14 pt" },
+  { value = "16", label = "16 pt" },
+  { value = "18", label = "18 pt" },
+  { value = "19", label = "19 pt (Default)" },
+  { value = "20", label = "20 pt" },
+  { value = "22", label = "22 pt" },
+  { value = "24", label = "24 pt" },
+]
+
+[[pages.groups.items]]
+id = "piano-osk-floating-vertical"
+type = "switch"
+title = "Vertical Floating Candidates"
+subtitle = "Arrange candidates vertically in the hardware-keyboard popup when the IM leaves orientation unspecified"
+icon = "format-justify-left-symbolic"
+order = 30
+check = ["/home/stream/.local/bin/piano-osk-ctl", "check", "floating-vertical"]
+turn_on = ["/home/stream/.local/bin/piano-osk-ctl", "set", "floating-vertical", "true"]
+turn_off = ["/home/stream/.local/bin/piano-osk-ctl", "set", "floating-vertical", "false"]
+
+[[pages.groups]]
+id = "privacy"
+title = "Privacy"
+order = 50
+
+[[pages.groups.items]]
+id = "piano-osk-clipboard-history"
+type = "switch"
+title = "In-Memory Clipboard History"
+subtitle = "Keep up to 10 recent non-secret text items in RAM only (skips x-kde-passwordManagerHint=secret; cleared on disable)"
+icon = "edit-paste-symbolic"
+order = 10
+check = ["/home/stream/.local/bin/piano-osk-ctl", "check", "clipboard-history"]
+turn_on = ["/home/stream/.local/bin/piano-osk-ctl", "set", "clipboard-history", "true"]
+turn_off = ["/home/stream/.local/bin/piano-osk-ctl", "set", "clipboard-history", "false"]

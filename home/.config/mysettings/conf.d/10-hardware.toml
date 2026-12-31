@@ -15,7 +15,7 @@ order = 5
 id = "battery-charge-mode"
 type = "choice"
 title = "Battery Charge Mode"
-subtitle = "Dual-cell bq27z561 charge threshold and AC bypass policy (prompts via Polkit)"
+subtitle = "Dual-cell charging policy through the restricted system helper"
 icon = "power-profile-balanced-symbolic"
 order = 20
 get = ["/home/stream/.local/bin/mipad-hw-ctl", "charge-mode", "get"]
@@ -48,19 +48,3 @@ order = 35
 check = ["systemctl", "--user", "is-active", "--quiet", "caffeine-lock-sync.service"]
 turn_on = ["systemctl", "--user", "enable", "--now", "caffeine-lock-sync.service"]
 turn_off = ["systemctl", "--user", "disable", "--now", "caffeine-lock-sync.service"]
-
-[[pages.groups]]
-id = "tablet-controls"
-title = "Tablet Input & System"
-order = 15
-
-[[pages.groups.items]]
-id = "osk-tablet"
-type = "switch"
-title = "Tablet On-Screen Keyboard (osk-tablet)"
-subtitle = "Full-width OSK with arrow keys and Fcitx 5 support when magnetic keyboard is detached"
-icon = "input-keyboard-symbolic"
-order = 10
-check = ["bash", "-c", "gnome-extensions list --enabled | grep -qx osk-tablet@tablet-linux"]
-turn_on = ["gnome-extensions", "enable", "osk-tablet@tablet-linux"]
-turn_off = ["gnome-extensions", "disable", "osk-tablet@tablet-linux"]

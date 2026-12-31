@@ -15,6 +15,7 @@ mkdir -p \
 
 install -m 755 "$REPO/bin/auto-power-profile" "$HOME/.local/bin/auto-power-profile"
 install -m 755 "$REPO/bin/mipad-hw-ctl" "$HOME/.local/bin/mipad-hw-ctl"
+install -m 755 "$REPO/bin/piano-osk-ctl" "$HOME/.local/bin/piano-osk-ctl"
 install -m 755 "$REPO/bin/caffeine-lock-sync" "$HOME/.local/bin/caffeine-lock-sync"
 install -m 644 "$REPO/home/.config/systemd/user/auto-power-profile.service" "$HOME/.config/systemd/user/auto-power-profile.service"
 install -m 644 "$REPO/home/.config/systemd/user/caffeine-lock-sync.service" "$HOME/.config/systemd/user/caffeine-lock-sync.service"
@@ -22,10 +23,15 @@ install -m 644 "$REPO/home/.config/tmux/tmux.conf" "$HOME/.config/tmux/tmux.conf
 install -m 644 "$REPO/home/.config/foot/foot.ini" "$HOME/.config/foot/foot.ini"
 install -m 644 "$REPO/home/.config/foot/ubuntu-palette.ini" "$HOME/.config/foot/ubuntu-palette.ini"
 install -m 644 "$REPO/home/.config/mysettings/conf.d/10-hardware.toml" "$HOME/.config/mysettings/conf.d/10-hardware.toml"
+install -m 644 "$REPO/home/.config/mysettings/conf.d/15-keyboard.toml" "$HOME/.config/mysettings/conf.d/15-keyboard.toml"
 cp -a "$REPO/home/.config/fcitx5/." "$HOME/.config/fcitx5/"
 install -m 644 "$REPO/home/.local/share/fcitx5/rime/default.custom.yaml" "$HOME/.local/share/fcitx5/rime/default.custom.yaml"
 install -m 644 "$REPO/home/.local/share/fcitx5/rime/rime_ice.custom.yaml" "$HOME/.local/share/fcitx5/rime/rime_ice.custom.yaml"
 install -m 644 "$REPO/home/.local/share/applications/mysettings.desktop" "$HOME/.local/share/applications/mysettings.desktop"
+
+if [ -f "$REPO/piano-osk/extension/metadata.json" ]; then
+  "$HOME/.local/bin/piano-osk-ctl" install "$REPO/piano-osk"
+fi
 
 if [ -x "$HOME/.local/bin/rnote" ]; then
   install -m 644 "$REPO/home/.local/share/applications/rnote.desktop" "$HOME/.local/share/applications/rnote.desktop"
@@ -33,8 +39,63 @@ fi
 update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 
 if command -v dconf >/dev/null 2>&1; then
+  # Preserve existing user disabled-extensions and explicit Piano OSK rollback choices
+  # when reloading declarative GNOME settings.
+  PREV_ENABLED="$(gsettings get org.gnome.shell enabled-extensions 2>/dev/null || true)"
+  PREV_DISABLED="$(gsettings get org.gnome.shell disabled-extensions 2>/dev/null || true)"
+
   dconf load / < "$REPO/gnome/dconf-settings.ini"
   dconf load /org/gnome/desktop/app-folders/ < "$REPO/gnome/app-folders.ini"
+
+  if [ -n "$PREV_DISABLED" ]; then
+    python3 - "$PREV_ENABLED" "$PREV_DISABLED" <<'PY'
+import ast, subprocess, sys
+
+MANAGED = ("piano-osk@device-management", "kimpanel@kde.org", "osk-tablet@tablet-linux")
+
+def parse_strv(raw: str) -> list[str]:
+    s = raw.strip()
+    if s.startswith("@as "):
+        s = s[4:].strip()
+    if not s:
+        return []
+    val = ast.literal_eval(s)
+    return [str(x) for x in val] if isinstance(val, list) else []
+
+def get_cur(key: str) -> list[str]:
+    out = subprocess.check_output(["gsettings", "get", "org.gnome.shell", key], text=True)
+    return parse_strv(out)
+
+def set_cur(key: str, items: list[str]) -> None:
+    dedup = list(dict.fromkeys(items))
+    lit = "[" + ", ".join(f"'{x}'" for x in dedup) + "]"
+    subprocess.run(["gsettings", "set", "org.gnome.shell", key, lit], check=True)
+
+prev_en = parse_strv(sys.argv[1])
+prev_dis = parse_strv(sys.argv[2])
+cur_en = get_cur("enabled-extensions")
+cur_dis = get_cur("disabled-extensions")
+
+# Keep any user-disabled non-managed extensions.
+for ext in prev_dis:
+    if ext not in MANAGED and ext not in cur_dis:
+        cur_dis.append(ext)
+        cur_en = [x for x in cur_en if x != ext]
+
+# If the user explicitly rolled back Piano OSK, keep that choice instead of overwriting it.
+if "piano-osk@device-management" in prev_dis:
+    for u in MANAGED:
+        cur_en = [x for x in cur_en if x != u]
+        cur_dis = [x for x in cur_dis if x != u]
+        if u in prev_en:
+            cur_en.append(u)
+        if u in prev_dis:
+            cur_dis.append(u)
+
+set_cur("disabled-extensions", cur_dis)
+set_cur("enabled-extensions", cur_en)
+PY
+  fi
 fi
 
 systemctl --user daemon-reload

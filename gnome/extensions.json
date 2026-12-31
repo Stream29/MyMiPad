@@ -3,10 +3,21 @@
   "platform": "xiaomi-pad-8-pro-piano",
   "extensions": [
     {
+      "uuid": "piano-osk@device-management",
+      "scope": "user",
+      "enabled": true,
+      "source": "https://github.com/Stream29/piano-osk",
+      "replaces": [
+        "osk-tablet@tablet-linux",
+        "kimpanel@kde.org"
+      ],
+      "notes": "Unified tablet on-screen keyboard and Fcitx 5 candidate panel (40pt tri-state top bar, dedicated number row, landscape split layout, spacebar swipe cursor, key preview). Managed via bin/piano-osk-ctl."
+    },
+    {
       "uuid": "osk-tablet@tablet-linux",
       "scope": "system",
-      "enabled": true,
-      "notes": "Full-width tablet on-screen keyboard with arrow keys, editing row, and Fcitx 5 integration; auto-activates via SW_TABLET_MODE when the magnetic keyboard is detached."
+      "enabled": false,
+      "notes": "Replaced by piano-osk@device-management; explicitly listed in disabled-extensions. Restored by `piano-osk-ctl rollback`."
     },
     {
       "uuid": "charge-indicator@tablet-linux",
@@ -17,8 +28,8 @@
     {
       "uuid": "kimpanel@kde.org",
       "scope": "system",
-      "enabled": true,
-      "notes": "Renders Fcitx 5 candidate popup with touch selection."
+      "enabled": false,
+      "notes": "Replaced by piano-osk@device-management; explicitly listed in disabled-extensions to override /usr/share/ubuntu/gnome-shell/modes/ubuntu.json. Restored by `piano-osk-ctl rollback`."
     },
     {
       "uuid": "clipboard-indicator@tudmotu.com",

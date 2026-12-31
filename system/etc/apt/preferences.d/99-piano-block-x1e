@@ -1,0 +1,6 @@
+# Prevent Ubuntu's Qualcomm X1E laptop meta-package from being pulled onto
+# Xiaomi Pad 8 Pro (SM8750/piano), which otherwise stuffs 42 MiB of x1e80100
+# firmware into dracut initrd and overflows the 96 MiB boot_a partition.
+Package: hwe-qcom-x1e-meta ubuntu-x1e-settings ubuntu-x1e-settings-nogrub
+Pin: release *
+Pin-Priority: -1

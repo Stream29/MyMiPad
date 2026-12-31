@@ -1,13 +1,13 @@
 # User-Space, Flatpak & Non-APT Packages (ARM64)
 
+- **Official ARM64 `.deb` packages**:
+  - **Google Chrome** (`google-chrome-stable` `arm64`, from `https://dl.google.com/linux/direct/google-chrome-stable_current_arm64.deb`, auto-configures official `arm64` APT repo; paired with `bin/google-chrome` wrapper for `--remote-debugging-port=9222` and Chrome-installed Kodex PWA)
+  - **Feishu** (`bytedance-feishu-stable` `arm64`)
+  - **Clash Party** (`mihomo-party` v2.0.6 `arm64`, paired with `system/etc/systemd/system/clash-party-helper.{socket,service}`)
 - **Flatpak (user `flathub` / USTC mirror, `aarch64`)**:
-  - `org.chromium.Chromium` (native ARM64 Blink browser replacing x86-only Google Chrome in the Dock + standalone Kodex PWA launcher)
   - `org.telegram.desktop` (Telegram Desktop)
   - `com.qq.QQ` (Linux QQ)
   - `com.github.PintaProject.Pinta` (Pinta)
-- **Official ARM64 `.deb` packages**:
-  - **Feishu** (`bytedance-feishu-stable` `arm64`)
-  - **Clash Party** (`mihomo-party` v2.0.6 `arm64`, paired with `system/etc/systemd/system/clash-party-helper.{socket,service}`)
 - **Official ARM64 tarballs / user binaries**:
   - **JetBrains Toolbox** (`linuxARM64`) → `~/.local/share/JetBrains/Toolbox/bin/`
   - **Zed** (`zed-linux-aarch64`) → `~/.local/zed.app/`

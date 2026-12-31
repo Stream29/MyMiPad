@@ -55,7 +55,7 @@ apply_profile() {
         return
     fi
     case "$power_source" in
-        ac)      target_profile=performance ;;
+        ac)      target_profile=balanced ;;
         battery) target_profile=power-saver ;;
     esac
     current_profile="$(get_active_profile)"
@@ -67,6 +67,7 @@ apply_profile() {
 }
 
 apply_profile
-upower --monitor | while IFS= read -r _; do
+while IFS= read -r _; do
     apply_profile
-done
+done < <(upower --monitor)
+exit 1

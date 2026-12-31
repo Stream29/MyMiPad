@@ -21,9 +21,9 @@
 
 - `piano` provides the standard `org.freedesktop.UPower.PowerProfiles` D-Bus interface via `tuned-ppd` without installing `powerprofilesctl`.
 - [`../bin/auto-power-profile`](../bin/auto-power-profile) (`auto-power-profile.service`) watches `upower --monitor` and sets `ActiveProfile` over D-Bus:
-  - **AC power (`OnBattery = false`)** → `performance` (`piano-performance`)
+  - **AC power (`OnBattery = false`)** → `balanced` (`piano-balanced`, retains full 3.53/4.32 GHz boost while avoiding 2.9 GHz idle floor)
   - **Battery (`OnBattery = true`)** → `power-saver` (`piano-powersave`)
-- GNOME power settings match `MyUbuntu` on AC (`sleep-inactive-ac-type='nothing'`, `idle-dim=false`, `power-button-action='suspend'`, `lock-delay=30`, `ubuntu-lock-on-suspend=true`) while preserving `sleep-inactive-battery-type='suspend'` for tablet battery life.
+- GNOME power settings match `MyUbuntu` on AC (`sleep-inactive-ac-type='nothing'`, `idle-dim=true`, `idle-delay=300`, `power-button-action='suspend'`, `lock-delay=30`, `ubuntu-lock-on-suspend=true`) while preserving `sleep-inactive-battery-type='suspend'` for tablet battery life.
 
 ## 4. Native ARM64 Rnote (`Stream29/rnote`)
 

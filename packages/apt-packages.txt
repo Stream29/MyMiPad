@@ -20,8 +20,27 @@ unar
 
 # Fonts & GNOME tools
 fonts-jetbrains-mono
+fonts-dejavu
+fonts-liberation
 gnome-tweaks
 gnome-shell-extension-manager
+seahorse
+gnome-system-monitor
+gnome-network-displays
+
+# Multimedia, codecs & archive
+ubuntu-restricted-addons
+vlc-plugin-pipewire
+gstreamer1.0-plugins-ugly
+unrar
+
+# Graphics, power & CLI diagnostics
+mesa-utils
+vulkan-tools
+wayland-utils
+powertop
+cloc
+weechat-curses
 
 # Input method (Fcitx 5 + Rime + Mozc)
 fcitx5
@@ -33,6 +52,15 @@ mozc-utils-gui
 
 # Networking (requires Tailscale official ARM64 repo for Ubuntu resolute)
 tailscale
+
+# Container & Android runtime (official Docker arm64 & Waydroid resolute repos)
+docker-ce
+docker-ce-cli
+containerd.io
+docker-buildx-plugin
+docker-compose-plugin
+docker-ce-rootless-extras
+waydroid
 
 # Native Rnote ARM64 build headers
 libappstream-dev

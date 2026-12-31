@@ -12,6 +12,13 @@
   - **JetBrains Toolbox** (`linuxARM64`) → `~/.local/share/JetBrains/Toolbox/bin/`
   - **Zed** (`zed-linux-aarch64`) → `~/.local/zed.app/`
   - **Rnote** (`Stream29/rnote`, `feat/touch-two-finger-gestures`, native `aarch64` build) → `~/.local/bin/rnote`
+  - **Snapgo** (`Stream29/snapgo`, native `aarch64` Rust + GTK4 release build) → `~/.local/bin/snapgo`, `~/.local/share/applications/org.snapgo.Snapgo.desktop`, icons under `~/.local/share/icons/hicolor/`, paired with user GNOME Shell extension `snapgo-pin@device-management`
   - **MySettings** (`Stream29/MySettings`, pure Python GTK4 + Libadwaita) → `~/.local/bin/mysettings` + `~/.config/mysettings/conf.d/10-hardware.toml`
+  - **Kubernetes CLIs** (`kubectl` v1.36.1 `linux/arm64`, `kind` v0.24.0 `linux/arm64`) → `~/.local/bin/{kubectl,kind}`
+  - **uv tools** (`ast-grep-cli` 0.51.4 providing `ast-grep`/`sg`, `yt-dlp` 2026.12.12) → `~/.local/bin/{ast-grep,sg,yt-dlp}`
+  - **OpenAI Codex CLI** (`@openai/codex` 0.180.0 installed via `nvm` Node `v26.3.0`) → symlinked at `~/.local/bin/codex`
   - **uv / uvx** (`aarch64-unknown-linux-gnu`), **Node.js** via `nvm` (`v26.3.0`), **Rust** via `rustup` (`stable`), **Kodex CLI & Daemon** (`linux-arm64`)
   - **PersonalSkills** → `~/ACodeSpace/push/PersonalSkills` symlinked into `~/.agents/`
+- **Third-party APT repositories & Android GPU overlay**:
+  - **Docker Engine** (`docker-ce` 29.10.2, `docker-ce-cli`, `containerd.io`, `docker-buildx-plugin`, `docker-compose-plugin`, `docker-ce-rootless-extras` from Docker official `resolute` `arm64` repo; `docker.service` enabled, user added to `docker` group)
+  - **Waydroid + SM8750 Adreno 830 GPU rendering** (`waydroid` 1.6.3 from `repo.waydro.id` `resolute main`; `arm64_only` VANILLA `20260927` system + MAINLINE `20261022` vendor images; `waydroid-sm8750-arm64-only.tar.zst` applied via `enable-gpu.py` enabling `mesa` EGL, `minigbm_gbm_mesa` gralloc, `freedreno` Vulkan, and `persist.waydroid.multi_windows=true`)

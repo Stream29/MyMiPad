@@ -39,6 +39,12 @@
       "notes": "O(1) notification URL hit-testing workaround for GNOME Shell 50."
     },
     {
+      "uuid": "snapgo-pin@device-management",
+      "scope": "user",
+      "enabled": true,
+      "notes": "Manages native Wayland Snapgo pin windows (always on top, sticky across workspaces, initial placement, and capture-overlay tucking) over private D-Bus."
+    },
+    {
       "uuid": "ding@rastersoft.com",
       "scope": "system",
       "enabled": true

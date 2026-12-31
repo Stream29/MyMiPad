@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO="$(cd -- "$(dirname -- "$0")/.." && pwd)"
+
+mkdir -p \
+  "$HOME/.local/bin" \
+  "$HOME/.config/fcitx5/conf" \
+  "$HOME/.config/tmux" \
+  "$HOME/.config/systemd/user" \
+  "$HOME/.local/share/fcitx5/rime" \
+  "$HOME/.local/share/applications"
+
+install -m 755 "$REPO/bin/auto-power-profile" "$HOME/.local/bin/auto-power-profile"
+install -m 644 "$REPO/home/.config/systemd/user/auto-power-profile.service" "$HOME/.config/systemd/user/auto-power-profile.service"
+install -m 644 "$REPO/home/.config/tmux/tmux.conf" "$HOME/.config/tmux/tmux.conf"
+cp -a "$REPO/home/.config/fcitx5/." "$HOME/.config/fcitx5/"
+install -m 644 "$REPO/home/.local/share/fcitx5/rime/default.custom.yaml" "$HOME/.local/share/fcitx5/rime/default.custom.yaml"
+install -m 644 "$REPO/home/.local/share/fcitx5/rime/rime_ice.custom.yaml" "$HOME/.local/share/fcitx5/rime/rime_ice.custom.yaml"
+
+if [ -x "$HOME/.local/bin/rnote" ]; then
+  install -m 644 "$REPO/home/.local/share/applications/rnote.desktop" "$HOME/.local/share/applications/rnote.desktop"
+  update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
+fi
+
+if command -v dconf >/dev/null 2>&1; then
+  dconf load / < "$REPO/gnome/dconf-settings.ini"
+  dconf load /org/gnome/desktop/app-folders/ < "$REPO/gnome/app-folders.ini"
+fi
+
+systemctl --user daemon-reload
+systemctl --user enable --now auto-power-profile.service
+echo "MyMiPad user configuration applied."

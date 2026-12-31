@@ -1,0 +1,28 @@
+patch:
+  switches:
+    - name: ascii_mode
+      states: [ 中, Ａ ]
+    - name: ascii_punct
+      states: [ ¥, $ ]
+    - name: traditionalization
+      states: [ 简, 繁 ]
+    - name: full_shape
+      states: [ 半角, 全角 ]
+    - name: search_single_char
+      states: [正常, 单字]
+      abbrev: [词, 单]
+  engine/filters:
+    - lua_filter@*corrector
+    - reverse_lookup_filter@radical_reverse_lookup
+    - lua_filter@*autocap_filter
+    - lua_filter@*v_filter
+    - lua_filter@*pin_cand_filter
+    - lua_filter@*long_word_filter
+    - lua_filter@*reduce_english_filter
+    - simplifier@traditionalize
+    - lua_filter@*search@radical_pinyin
+    - uniquifier
+  translator/initial_quality: 1.2
+  custom_phrase/initial_quality: 1.2
+  custom_phrase/db_class: tabledb
+  pin_cand_filter/@next: jiu	就

@@ -1,0 +1,42 @@
+# Core CLI & build toolchain
+git
+gh
+curl
+tmux
+ripgrep
+vim
+htop
+fastfetch
+file
+build-essential
+cmake
+meson
+ninja-build
+pkg-config
+gettext
+wl-clipboard
+rclone
+unar
+
+# Fonts & GNOME tools
+fonts-jetbrains-mono
+gnome-tweaks
+gnome-shell-extension-manager
+
+# Input method (Fcitx 5 + Rime + Mozc)
+fcitx5
+fcitx5-rime
+fcitx5-chinese-addons
+fcitx5-mozc
+fcitx5-config-qt
+mozc-utils-gui
+
+# Networking (requires Tailscale official ARM64 repo for Ubuntu resolute)
+tailscale
+
+# Native Rnote ARM64 build headers
+libappstream-dev
+libgtk-4-dev
+libadwaita-1-dev
+libasound2-dev
+libxml2-dev

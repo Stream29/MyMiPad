@@ -1,0 +1,62 @@
+{
+  "gnome_shell_target": "50.1",
+  "platform": "xiaomi-pad-8-pro-piano",
+  "extensions": [
+    {
+      "uuid": "osk-tablet@tablet-linux",
+      "scope": "system",
+      "enabled": true,
+      "notes": "Full-width tablet on-screen keyboard with arrow keys, editing row, and Fcitx 5 integration; auto-activates via SW_TABLET_MODE when the magnetic keyboard is detached."
+    },
+    {
+      "uuid": "charge-indicator@tablet-linux",
+      "scope": "system",
+      "enabled": true,
+      "notes": "Top bar charging power indicator and pause-charging toggle."
+    },
+    {
+      "uuid": "kimpanel@kde.org",
+      "scope": "system",
+      "enabled": true,
+      "notes": "Renders Fcitx 5 candidate popup with touch selection."
+    },
+    {
+      "uuid": "clipboard-indicator@tudmotu.com",
+      "scope": "user",
+      "enabled": true,
+      "notes": "Synced with MyUbuntu memory-leak/lazy-image patch (v74)."
+    },
+    {
+      "uuid": "caffeine@patapon.info",
+      "scope": "user",
+      "enabled": true,
+      "notes": "Manual keep-awake toggle."
+    },
+    {
+      "uuid": "url-highlighter-fix@device-management",
+      "scope": "user",
+      "enabled": true,
+      "notes": "O(1) notification URL hit-testing workaround for GNOME Shell 50."
+    },
+    {
+      "uuid": "ding@rastersoft.com",
+      "scope": "system",
+      "enabled": true
+    },
+    {
+      "uuid": "tiling-assistant@ubuntu.com",
+      "scope": "system",
+      "enabled": true
+    },
+    {
+      "uuid": "ubuntu-appindicators@ubuntu.com",
+      "scope": "system",
+      "enabled": true
+    },
+    {
+      "uuid": "ubuntu-dock@ubuntu.com",
+      "scope": "system",
+      "enabled": true
+    }
+  ]
+}

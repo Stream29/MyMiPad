@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+secret/
+*.pem
+*.key
+*.img
+*.bin

@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: slwyts <slwyts@foxmail.com>
+Date: Thu, 22 Oct 2026 10:18:53 +0800
+Subject: [PATCH] tee: qcomtee: allocate large and public shared buffers from
+ CMA (Linux 7.4 port)
+
+Combined port of Project SunUEFI Linux 7.3 patches 0434 and 0438 to
+Linux 7.4 (yzddmr6/linux-sm8750@e87020348141086978e542fcd9661fbf4359e82a),
+preserving original authorship, Signed-off-by, and GPL-2.0-only license
+of drivers/tee/qcomtee/shm.c:
+
+1. 0434-LOCAL-qcomtee-large-shared-memory.patch
+   Author: slwyts <slwyts@foxmail.com>
+   QTEE memory objects require physically contiguous shared memory.
+   Signed trust applications such as the 11 MiB Goodix image on SM8750
+   exceed the buddy maximum allocation order, causing alloc_pages_exact
+   to warn and return ENOMEM.
+
+2. 0438-LOCAL-qcomtee-public-buffers-cma.patch
+   Author: slwyts <slwyts@foxmail.com>
+   The Goodix QSEECom-compatible application on SM8750 rejects a small
+   shared buffer allocated above 4 GiB, even though its command
+   interface uses 64-bit addresses. The board default CMA pool already
+   expresses the supported allocation range and works for signed
+   application images.
+
+Allocate public shared buffers (!(shm->flags & TEE_SHM_PRIV)) and large
+shared buffers (get_order(size) > MAX_PAGE_ORDER) from the default CMA
+pool cached in pool->private_data (dev_get_cma_area(NULL)) via
+cma_alloc(), retaining qcomtee_shm_register() and symmetric teardown on
+registration failure and pool_op_free(). Keep small private invocation
+buffers on tee_dyn_shm_alloc_helper(), and return -ENOMEM for oversized
+requests when CMA is unavailable.
+
+License: GPL-2.0-only (matching drivers/tee/qcomtee/shm.c).
+
+Signed-off-by: slwyts <slwyts@foxmail.com>
+---
+--- a/drivers/tee/qcomtee/shm.c
++++ b/drivers/tee/qcomtee/shm.c
+@@ -5,8 +5,11 @@
+ 
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
++#include <linux/cma.h>
++#include <linux/dma-map-ops.h>
+ #include <linux/firmware/qcom/qcom_tzmem.h>
+ #include <linux/mm.h>
++#include <linux/overflow.h>
+ 
+ #include "qcomtee.h"
+ 
+@@ -114,15 +117,80 @@
+ 	return 0;
+ }
+ 
++static bool qcomtee_large_shm(size_t size)
++{
++	return get_order(size) > MAX_PAGE_ORDER;
++}
++
++static bool qcomtee_cma_shm(struct tee_shm_pool *pool, struct tee_shm *shm,
++			   size_t size)
++{
++	return IS_ENABLED(CONFIG_DMA_CMA) && pool->private_data &&
++		(!(shm->flags & TEE_SHM_PRIV) || qcomtee_large_shm(size));
++}
++
+ static int pool_op_alloc(struct tee_shm_pool *pool, struct tee_shm *shm,
+ 			 size_t size, size_t align)
+ {
+-	return tee_dyn_shm_alloc_helper(shm, size, align, qcomtee_shm_register);
++	struct page *page;
++	struct page **pages;
++	size_t rounded, nr_pages;
++	size_t i;
++	int ret;
++
++	if (!size || check_add_overflow(size, PAGE_SIZE - 1, &rounded))
++		return -EINVAL;
++	if (!qcomtee_cma_shm(pool, shm, size)) {
++		if (qcomtee_large_shm(size))
++			return -ENOMEM;
++		return tee_dyn_shm_alloc_helper(shm, size, align, qcomtee_shm_register);
++	}
++
++	/*
++	 * Use the declared contiguous pool for application-visible buffers.
++	 * Its DT allocation range also describes the legacy TA address limit.
++	 * Private invocation buffers keep the ordinary small-allocation path.
++	 */
++	nr_pages = rounded >> PAGE_SHIFT;
++	page = cma_alloc(pool->private_data, nr_pages, 0, false);
++	if (!page)
++		return -ENOMEM;
++	pages = kcalloc(nr_pages, sizeof(*pages), GFP_KERNEL);
++	if (!pages) {
++		ret = -ENOMEM;
++		goto release_cma;
++	}
++	for (i = 0; i < nr_pages; i++)
++		pages[i] = pfn_to_page(page_to_pfn(page) + i);
++	shm->kaddr = page_address(page);
++	shm->paddr = page_to_phys(page);
++	shm->size = nr_pages << PAGE_SHIFT;
++	shm->pages = pages;
++	shm->num_pages = nr_pages;
++	memset(shm->kaddr, 0, shm->size);
++	ret = qcomtee_shm_register(shm->ctx, shm, pages, nr_pages,
++				  (unsigned long)shm->kaddr);
++	if (!ret)
++		return 0;
++	shm->kaddr = NULL;
++	shm->pages = NULL;
++	kfree(pages);
++release_cma:
++	cma_release(pool->private_data, page, nr_pages);
++	return ret;
+ }
+ 
+ static void pool_op_free(struct tee_shm_pool *pool, struct tee_shm *shm)
+ {
+-	tee_dyn_shm_free_helper(shm, qcomtee_shm_unregister);
++	if (!qcomtee_cma_shm(pool, shm, shm->size)) {
++		tee_dyn_shm_free_helper(shm, qcomtee_shm_unregister);
++		return;
++	}
++	qcomtee_shm_unregister(shm->ctx, shm);
++	cma_release(pool->private_data, shm->pages[0], shm->num_pages);
++	kfree(shm->pages);
++	shm->pages = NULL;
++	shm->kaddr = NULL;
+ }
+ 
+ static void pool_op_destroy_pool(struct tee_shm_pool *pool)
+@@ -145,6 +213,8 @@
+ 		return ERR_PTR(-ENOMEM);
+ 
+ 	pool->ops = &pool_ops;
++	if (IS_ENABLED(CONFIG_DMA_CMA))
++		pool->private_data = dev_get_cma_area(NULL);
+ 
+ 	return pool;
+ }

@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Local Draft <draft@local.invalid>
+Date: Fri, 1 Jan 2027 05:25:00 +0800
+Subject: [PATCH 2/2] arm64: dts: qcom: sm8750-piano: Describe disabled FM19511
+ NFC tag on I2C10
+
+Describe the Xiaomi Pad 8 Pro (piano) FM19511 Type 2 NFC tag wiring on
+QUP2 SE2 (&i2c10, i2c@888000, GPIO8/9 at 400 kHz, I2C address 0x57) and
+its TLMM GPIO209 falling-edge open-drain interrupt pin state for
+yzddmr6/linux-sm8750 (Linux 7.4.0-rc2, commit
+e87020348141086978e542fcd9661fbf4359e82a).
+
+Keep both &i2c10 and eeprom@57 explicitly status = "disabled" and mark
+eeprom@57 read-only. Leave &qupv3_2, &gpi_dma2, and
+sm8750-xiaomi-piano-desktop.dts untouched so no disabled bus or device is
+enabled by default.
+
+Target file SPDX license: BSD-3-Clause (preserved unchanged).
+Derived-from: slwyts/Project-SunUEFI@622a969a7f2b04e5f9383d558f4021995528d566
+  patches/linux/7.3/0721-LOCAL-arm64-dts-qcom-sm8750-piano-connect-the-fm19511-nfc-tag.patch
+  (Author: Cryolitia PukNgae <cryolitia.pukngae@linux.dev>; Project-SunUEFI
+  patches/linux/ directory default license: GPL-2.0-or-later)
+Reference: https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/45fb9bd6ae5ba2942fc1d53e4b6b46ef76992f71/drivers/ntag/fm19511/ntag_i2c_drv.c
+---
+ .../boot/dts/qcom/sm8750-xiaomi-piano.dts     | 38 +++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts b/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts
+--- a/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts
++++ b/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts
+@@ -1351,6 +1351,28 @@ backlight_secondary: backlight@11 {
+ 	};
+ };
+ 
++/*
++ * FM19511 Type 2 NFC tag wiring from stock/Project-SunUEFI 0721.
++ * Both the bus and tag node stay disabled by default; enabling requires
++ * explicit board-level opt-in and only provides local read-only NVMEM.
++ */
++&i2c10 {
++	clock-frequency = <400000>;
++	pinctrl-names = "default", "sleep";
++	pinctrl-1 = <&qup_i2c10_sleep>;
++	status = "disabled";
++
++	eeprom@57 {
++		compatible = "fmsh,fm19511";
++		reg = <0x57>;
++		read-only;
++		interrupts-extended = <&tlmm 209 IRQ_TYPE_EDGE_FALLING>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&fm19511_irq>;
++		status = "disabled";
++	};
++};
++
+ &i2c11 {
+ 	fuel-gauge@55 {
+ 		compatible = "ti,bq27z561";
+@@ -2041,6 +2063,22 @@ fingerprint_irq_default: fingerprint-irq-default-state {
+ 		drive-strength = <2>;
+ 		bias-pull-down;
+ 	};
++
++	qup_i2c10_sleep: qup-i2c10-sleep-state {
++		pins = "gpio8", "gpio9";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-up;
++		output-disable;
++	};
++
++	fm19511_irq: fm19511-irq-state {
++		pins = "gpio209";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-up;
++		output-disable;
++	};
+ };
+ 
+ /*
+-- 
+2.47.0

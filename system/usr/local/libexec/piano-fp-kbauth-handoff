@@ -1,0 +1,89 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Coordinate piano-keyboard-auth.service around fprintd.service so QTEE RPMB
+# listener 0x2000 is released when fprintd starts and resumed only if this
+# helper actually paused an active keyboard-auth instance.
+set -eu
+
+UNIT="piano-keyboard-auth.service"
+MARKER="/run/piano-fp-kbauth-paused"
+SYSTEMCTL="/usr/bin/systemctl"
+
+remove_marker() {
+	if [ -e "$MARKER" ] || [ -L "$MARKER" ]; then
+		rm -f "$MARKER"
+	fi
+}
+
+case "${1:-}" in
+pause)
+	load_state=$("$SYSTEMCTL" show -p LoadState --value "$UNIT") || {
+		echo "piano-fp-kbauth-handoff: failed to query LoadState for $UNIT" >&2
+		exit 1
+	}
+	case "$load_state" in
+	not-found)
+		remove_marker
+		exit 0
+		;;
+	loaded|masked|stub)
+		;;
+	*)
+		echo "piano-fp-kbauth-handoff: unexpected LoadState '$load_state' for $UNIT" >&2
+		exit 1
+		;;
+	esac
+	active_state=$("$SYSTEMCTL" show -p ActiveState --value "$UNIT") || {
+		echo "piano-fp-kbauth-handoff: failed to query ActiveState for $UNIT" >&2
+		exit 1
+	}
+	case "$active_state" in
+	inactive|failed)
+		# Preserve administrator's stopped state (no new marker), while
+		# keeping any existing valid marker left by a prior failed resume.
+		exit 0
+		;;
+	deactivating)
+		# Wait for an in-progress stop to release QTEE without recording a
+		# resume marker (the service was already being stopped).
+		if ! "$SYSTEMCTL" stop "$UNIT"; then
+			echo "piano-fp-kbauth-handoff: failed waiting for $UNIT to finish stopping" >&2
+			exit 1
+		fi
+		;;
+	active|activating|reloading)
+		umask 077
+		if [ -L "$MARKER" ] || { [ -e "$MARKER" ] && [ ! -f "$MARKER" ]; }; then
+			echo "piano-fp-kbauth-handoff: refusing non-regular marker $MARKER" >&2
+			exit 1
+		fi
+		had_marker=0
+		[ -f "$MARKER" ] && had_marker=1
+		: > "$MARKER"
+		if ! "$SYSTEMCTL" stop "$UNIT"; then
+			[ "$had_marker" -eq 0 ] && remove_marker
+			echo "piano-fp-kbauth-handoff: failed to stop $UNIT" >&2
+			exit 1
+		fi
+		;;
+	*)
+		echo "piano-fp-kbauth-handoff: unexpected ActiveState '$active_state' for $UNIT" >&2
+		exit 1
+		;;
+	esac
+	;;
+resume)
+	if [ -f "$MARKER" ] && [ ! -L "$MARKER" ]; then
+		if "$SYSTEMCTL" start "$UNIT"; then
+			rm -f "$MARKER"
+		else
+			echo "piano-fp-kbauth-handoff: failed to resume $UNIT; keeping $MARKER" >&2
+			exit 1
+		fi
+	fi
+	;;
+*)
+	echo "usage: $0 pause|resume" >&2
+	exit 2
+	;;
+esac

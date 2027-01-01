@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Local Execution <offline-fp3@local>
+Date: Fri, 1 Jan 2027 22:58:00 +0800
+Subject: [PATCH] arm64: dts: qcom: sm8750-xiaomi-piano: enable Goodix
+ fingerprint board control and L9B regulator
+
+Enable the already-described side fingerprint board control node
+(`fingerprint`, `xiaomi,piano-goodix-control`, TLMM GPIO73 reset and
+GPIO85 IRQ) and its PM8550 LDO9 regulator (`vreg_l9b_3p3`, clamped to
+3296000 uV in HPM without `vdd-l8-l9-supply`, `regulator-boot-on`,
+`regulator-always-on`, or BOB1) in sm8750-xiaomi-piano.dts.
+
+All other nodes, including FM19511 NFC (`&i2c10` / `eeprom@57`) and
+`reserved-memory`/CMA regions, remain unchanged.
+
+Target file SPDX license: BSD-3-Clause (preserved unchanged).
+---
+--- a/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts
++++ b/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts
+@@ -263,7 +263,7 @@
+ 		pinctrl-0 = <&fingerprint_reset_default>, <&fingerprint_irq_default>;
+ 		pinctrl-names = "default";
+ 
+-		status = "disabled";
++		status = "okay";
+ 	};
+ 
+ 	/*
+@@ -603,7 +603,7 @@
+ 			regulator-max-microvolt = <3296000>;
+ 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+ 
+-			status = "disabled";
++			status = "okay";
+ 		};
+ 
+ 		/* Stock keyboard bridge dvdd (1800000 uV request, VSET reads 1800 mV). */

@@ -1,0 +1,156 @@
+Subject: [PATCH] libfprint: add named UIO subtype for udev enumeration
+
+Add a core named-UIO udev enumeration subtype to Ubuntu Resolute libfprint
+(1:1.95.1+tod1-0ubuntu2):
+- Add FPI_DEVICE_UDEV_SUBTYPE_UIO (1 << 2) and FpIdEntry.uio_name while
+  preserving existing field offsets and Ubuntu TOD padding accounting
+  (TOD_PADDING_ALIGNED).
+- Lazily query the udev "uio" subsystem at most once during fp_context_enumerate()
+  and require an exact non-empty match against the sysfs "name" attribute.
+- Return NULL from fpi_device_get_udev_data() for FPI_DEVICE_UDEV_SUBTYPE_UIO
+  because named UIO is used for enumeration matching only and does not expose
+  a raw UIO device path.
+
+Reference: Follows the ordinary named-UIO enumeration convention in
+https://github.com/slwyts/Project-SunUEFI/blob/5b065814f5a0030215342a75d7f128c033cfed78/patches/libfprint/1.94.100/0001-piano-goodix-uio.patch
+Implemented independently for the Ubuntu TOD layout; does not import the
+upstream patch, register any driver, or touch authentication logic.
+
+---
+--- a/libfprint/fpi-device.h
++++ b/libfprint/fpi-device.h
+@@ -29,12 +29,14 @@
+  * FpiDeviceUdevSubtypeFlags:
+  * @FPI_DEVICE_UDEV_SUBTYPE_SPIDEV: The device requires an spidev node
+  * @FPI_DEVICE_UDEV_SUBTYPE_HIDRAW: The device requires a hidraw node
++ * @FPI_DEVICE_UDEV_SUBTYPE_UIO: The device requires a named uio node
+  *
+  * Bitfield of required hardware resources for a udev-backed device.
+  */
+ typedef enum {
+   FPI_DEVICE_UDEV_SUBTYPE_SPIDEV = 1 << 0,
+   FPI_DEVICE_UDEV_SUBTYPE_HIDRAW = 1 << 1,
++  FPI_DEVICE_UDEV_SUBTYPE_UIO = 1 << 2,
+ } FpiDeviceUdevSubtypeFlags;
+ 
+ /**
+@@ -46,6 +48,7 @@
+  * @udev_types: Subtypes for udev-based devices
+  * @spi_acpi_id: ACPI ID (for SPI devices)
+  * @hid_id: HID device identifier (for HID devices)
++ * @uio_name: UIO sysfs name attribute (for named UIO devices)
+  *
+  * An entry in the table of supported hardware. For USB devices, the product ID
+  * and vendor ID should be provided. The optional @driver_data field defaults
+@@ -78,6 +81,7 @@
+         guint pid;
+         guint vid;
+       } hid_id;
++      const gchar              *uio_name;
+     };
+   };
+ 
+@@ -86,7 +90,7 @@
+   TOD_PADDING_ALIGNED (16,
+                        sizeof (guint) * 2 +
+                        sizeof (FpiDeviceUdevSubtypeFlags) +
+-                       sizeof (gpointer));
++                       sizeof (gpointer) * 2);
+ };
+ 
+ /**
+--- a/libfprint/fp-context.c
++++ b/libfprint/fp-context.c
+@@ -490,6 +490,8 @@
+ 
+     g_autoptr(GList) spidev_devices = g_udev_client_query_by_subsystem (udev_client, "spidev");
+     g_autoptr(GList) hidraw_devices = g_udev_client_query_by_subsystem (udev_client, "hidraw");
++    g_autoptr(GList) uio_devices = NULL;
++    gboolean uio_queried = FALSE;
+ 
+     /* for each potential driver, try to match all requested resources. */
+     for (i = 0; i < priv->drivers->len; i++)
+@@ -503,7 +505,7 @@
+ 
+         for (entry = cls->id_table; entry->udev_types; entry++)
+           {
+-            GList *matched_spidev = NULL, *matched_hidraw = NULL;
++            GList *matched_spidev = NULL, *matched_hidraw = NULL, *matched_uio = NULL;
+ 
+             if (entry->udev_types & FPI_DEVICE_UDEV_SUBTYPE_SPIDEV)
+               {
+@@ -541,6 +543,31 @@
+                 if (matched_hidraw == NULL)
+                   continue;
+               }
++            if (entry->udev_types & FPI_DEVICE_UDEV_SUBTYPE_UIO)
++              {
++                if (!entry->uio_name || entry->uio_name[0] == '\0')
++                  continue;
++
++                if (!uio_queried)
++                  {
++                    uio_devices = g_udev_client_query_by_subsystem (udev_client, "uio");
++                    uio_queried = TRUE;
++                  }
++
++                for (matched_uio = uio_devices; matched_uio; matched_uio = matched_uio->next)
++                  {
++                    const gchar *uio_name = g_udev_device_get_sysfs_attr (matched_uio->data, "name");
++
++                    if (!uio_name || uio_name[0] == '\0')
++                      continue;
++
++                    if (g_strcmp0 (uio_name, entry->uio_name) == 0)
++                      break;
++                  }
++                /* If match was not found exit */
++                if (matched_uio == NULL)
++                  continue;
++              }
+             priv->pending_devices++;
+             g_async_initable_new_async (driver,
+                                         G_PRIORITY_LOW,
+@@ -562,12 +589,18 @@
+                 g_object_unref (matched_hidraw->data);
+                 hidraw_devices = g_list_delete_link (hidraw_devices, matched_hidraw);
+               }
++            if (matched_uio)
++              {
++                g_object_unref (matched_uio->data);
++                uio_devices = g_list_delete_link (uio_devices, matched_uio);
++              }
+           }
+       }
+ 
+-    /* free all unused elemnts in both lists */
++    /* free all unused elements in udev device lists */
+     g_list_foreach (spidev_devices, (GFunc) g_object_unref, NULL);
+     g_list_foreach (hidraw_devices, (GFunc) g_object_unref, NULL);
++    g_list_foreach (uio_devices, (GFunc) g_object_unref, NULL);
+   }
+ #endif
+ 
+--- a/libfprint/fpi-device.c
++++ b/libfprint/fpi-device.c
+@@ -455,7 +455,8 @@
+  * Get a subtype-specific hardware resource for this #FpDevice. Only permissible to call if the
+  * #FpDevice is of type %FP_DEVICE_TYPE_UDEV.
+  *
+- * Returns: Depends on @subtype; for SPIDEV/HIDRAW returns a path to the relevant device.
++ * Returns: Depends on @subtype; for SPIDEV/HIDRAW returns a path to the relevant device,
++ *   and for named UIO returns %NULL because it is used for enumeration matching only.
+  */
+ gpointer
+ fpi_device_get_udev_data (FpDevice *device, FpiDeviceUdevSubtypeFlags subtype)
+@@ -473,6 +474,10 @@
+     case FPI_DEVICE_UDEV_SUBTYPE_SPIDEV:
+       return priv->udev_data.spidev_path;
+ 
++    case FPI_DEVICE_UDEV_SUBTYPE_UIO:
++      /* Named UIO is used for udev enumeration matching only; do not expose a raw UIO device path. */
++      return NULL;
++
+     default:
+       g_return_val_if_reached (NULL);
+       return NULL;

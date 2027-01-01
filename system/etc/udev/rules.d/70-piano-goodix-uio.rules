@@ -1,0 +1,1 @@
+SUBSYSTEM=="uio", ATTR{name}=="piano-goodix", OWNER="root", GROUP="root", MODE="0600"

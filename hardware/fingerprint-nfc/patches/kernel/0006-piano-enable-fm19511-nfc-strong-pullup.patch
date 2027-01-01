@@ -1,0 +1,33 @@
+--- a/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts
++++ b/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts
+@@ -1360,16 +1360,15 @@
+ 	clock-frequency = <400000>;
+ 	pinctrl-names = "default", "sleep";
+ 	pinctrl-1 = <&qup_i2c10_sleep>;
+-	status = "disabled";
++	status = "okay";
+ 
+ 	eeprom@57 {
+ 		compatible = "fmsh,fm19511";
+ 		reg = <0x57>;
+-		read-only;
+ 		interrupts-extended = <&tlmm 209 IRQ_TYPE_EDGE_FALLING>;
+ 		pinctrl-names = "default";
+ 		pinctrl-0 = <&fm19511_irq>;
+-		status = "disabled";
++		status = "okay";
+ 	};
+ };
+ 
+@@ -1830,6 +1829,11 @@
+ 	bias-pull-up = <2200>;
+ };
+ 
++/* Stock NFC I2C uses qcom,i2c_pull. */
++&qup_i2c10_data_clk {
++	bias-pull-up = <2200>;
++};
++
+ &qup_i2c11_data_clk {
+ 	bias-pull-up = <2200>;
+ };

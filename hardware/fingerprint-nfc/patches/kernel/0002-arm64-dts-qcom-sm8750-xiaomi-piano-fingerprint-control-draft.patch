@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Offline Draft <offline-draft@local>
+Date: Fri, 1 Jan 2027 05:25:00 +0800
+Subject: [PATCH DRAFT] arm64: dts: qcom: sm8750-xiaomi-piano: add disabled
+ fingerprint board control nodes
+
+Add the board-level fingerprint control device node, its PM8550 LDO9
+regulator entry (vreg_l9b_3p3), and TLMM pin states for GPIO73 (reset)
+and GPIO85 (IRQ) to sm8750-xiaomi-piano.dts, keeping both the consumer
+and regulator disabled by default.
+
+Target baseline and license preservation:
+- Target file: yzddmr6/linux-sm8750@e87020348141086978e542fcd9661fbf4359e82a
+  arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts (SPDX: BSD-3-Clause).
+- Board control mapping derived from:
+  - lmnduy/SunUEFI@a25c35170bb320314e8f20b6db070d00230a8899
+    linux/dts/piano-fingerprint.dtso (SPDX: GPL-2.0-or-later OR MIT).
+  - MiCode/kernel_devicetree@7333e86a6e64060ba1c9e93678fc75b5f591c3aa
+    qcom/piano-sm8750.dtsi and qcom/sun-regulators.dtsi (overlay SPDX:
+    BSD-3-Clause), cross-checked with stock offline DTBO p81_n1_142.
+
+Key adaptations to sm8750-xiaomi-piano.dts context:
+- Place the non-MMIO board platform node under root `/` (sm8750.dtsi
+  `/soc@0` is a simple-bus) instead of overlaying `/soc/xiaomi_fingerprint`,
+  preserving stock-overlay isolation.
+- Bind `vreg_l9b_3p3: ldo9` under `&apps_rsc/regulators-0` (PM8550,
+  `qcom,pmic-id = "b"`), NOT `regulators-4` (PM8550VE PMIC F in this DTS).
+- Replace raw flags and SunUEFI-local labels with named DT symbols
+  (`&vreg_l9b_3p3`, `&tlmm`, `GPIO_ACTIVE_LOW`, `GPIO_ACTIVE_HIGH`,
+  `RPMH_REGULATOR_MODE_HPM`).
+- Clamp `ldo9` to 3296000 uV (nearest PM8550 PLDO 8 mV step below the
+  3.3 V factory ceiling), omit unverified `vdd-l8-l9-supply`, and keep
+  both `vreg_l9b_3p3` and `fingerprint` `status = "disabled"` so no RPMh
+  vote or power-on occurs.
+---
+ .../boot/dts/qcom/sm8750-xiaomi-piano.dts     | 57 +++++++++++++++++++
+ 1 file changed, 57 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts b/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts
+index 000000000000..000000000000 100644
+--- a/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts
++++ b/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts
+@@ -244,6 +244,27 @@
+ 			wakeup-event-action = <EV_ACT_DEASSERTED>;
+ 		};
+ 	};
++
++	/*
++	 * Side power-key fingerprint sensor board control (power, reset, and
++	 * IRQ lifecycle only; no MMIO or biometric data path). Derived from
++	 * SunUEFI linux/dts/piano-fingerprint.dtso and stock p81_n1_142 DTBO
++	 * resources (L9B, TLMM GPIO73 reset, TLMM GPIO85 IRQ). Kept disabled
++	 * until L9B supply topology and a compliant userspace backend are
++	 * confirmed.
++	 */
++	fingerprint: fingerprint {
++		compatible = "xiaomi,piano-goodix-control";
++
++		vdd-supply = <&vreg_l9b_3p3>;
++		reset-gpios = <&tlmm 73 GPIO_ACTIVE_LOW>;
++		irq-gpios = <&tlmm 85 GPIO_ACTIVE_HIGH>;
++
++		pinctrl-0 = <&fingerprint_reset_default>, <&fingerprint_irq_default>;
++		pinctrl-names = "default";
++
++		status = "disabled";
++	};
+ 
+ 	/*
+ 	 * LCD bias rails of the panel (stock display_panel_vsp/vsn): fixed
+@@ -567,7 +588,24 @@
+ 			regulator-max-microvolt = <3148000>;
+ 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+ 		};
+ 
++		/*
++		 * Stock fingerprint 3.3 V rail (L9B / pm_humu_l9). The stock
++		 * request of 3300000 uV is off the 8 mV PM8550 PLDO step; the
++		 * nearest lower selector below 3.3 V is 3296000 uV. The parent
++		 * input supply (vdd-l8-l9-supply) is unverified on piano and
++		 * intentionally omitted; keep disabled so no RPMh vote or
++		 * power-on occurs.
++		 */
++		vreg_l9b_3p3: ldo9 {
++			regulator-name = "vreg_l9b_3p3";
++			regulator-min-microvolt = <3296000>;
++			regulator-max-microvolt = <3296000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++
++			status = "disabled";
++		};
++
+ 		/* Stock keyboard bridge dvdd (1800000 uV request, VSET reads 1800 mV). */
+ 		vreg_l11b_1p8: ldo11 {
+ 			regulator-name = "vreg_l11b_1p8";
+@@ -1984,7 +2022,26 @@
+ 		bias-pull-down;
+ 		output-low;
+ 	};
++
++	/*
++	 * Stock fingerprint_reset_{high,low} (GPIO73) and
++	 * fingerprint_irq_default (GPIO85). Reset direction and initial
++	 * asserted (physical low) level are driven by the consumer via gpiolib.
++	 */
++	fingerprint_reset_default: fingerprint-reset-default-state {
++		pins = "gpio73";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
++	};
++
++	fingerprint_irq_default: fingerprint-irq-default-state {
++		pins = "gpio85";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++	};
+ };
+ 
+ /*
+  * The trace NOC has no consumer on this board (no CoreSight trace is used),

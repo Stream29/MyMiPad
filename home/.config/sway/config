@@ -1,0 +1,28 @@
+# Keep the packaged Sway defaults for directly launched sessions.
+include /etc/sway/config
+
+# Leave Super+Space to the input method.
+unbindsym Mod4+space
+
+# Open foot directly on Super+Enter.
+unbindsym Mod4+Return
+bindsym Mod4+Return exec foot
+
+# Open wofi --show drun when installed; fall back to wmenu-run otherwise.
+unbindsym Mod4+d
+bindsym Mod4+d exec $HOME/.local/bin/sway-launcher
+
+# Close the focused window without Shift.
+unbindsym Mod4+Shift+q
+bindsym Mod4+q kill
+
+# Exit Sway directly back to the original TTY without exiting the shell.
+unbindsym Mod4+Shift+e
+unbindsym Mod4+e
+bindsym Mod4+e exit
+
+# Non-Super exit shortcut usable on internal/compact keyboards (confirmed via swaynag).
+bindsym Control+Mod1+Shift+Escape exec swaynag -t warning -m 'Exit Sway and return to the TTY?' -B 'Yes, exit sway' 'swaymsg exit'
+
+# Settings shared by Sway sessions on this device.
+include common.conf

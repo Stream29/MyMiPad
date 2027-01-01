@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Sway application launcher: prefer wofi --show drun, fall back to wmenu-run.
+if command -v wofi >/dev/null 2>&1; then
+    exec wofi --show drun
+elif command -v wmenu-run >/dev/null 2>&1; then
+    exec wmenu-run
+else
+    msg="No Sway launcher installed (missing wofi and wmenu-run)."
+    printf 'sway-launcher: %s\n' "$msg" >&2
+    if [[ -n "${WAYLAND_DISPLAY:-}" ]] && command -v swaynag >/dev/null 2>&1; then
+        exec swaynag -t warning -m "$msg"
+    elif command -v notify-send >/dev/null 2>&1; then
+        notify-send -a "sway-launcher" "Launcher unavailable" "$msg" || true
+    fi
+    exit 127
+fi

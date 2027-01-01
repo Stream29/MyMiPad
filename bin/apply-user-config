@@ -8,6 +8,7 @@ mkdir -p \
   "$HOME/.config/fcitx5/conf" \
   "$HOME/.config/foot" \
   "$HOME/.config/mysettings/conf.d" \
+  "$HOME/.config/sway/local.d" \
   "$HOME/.config/tmux" \
   "$HOME/.config/systemd/user" \
   "$HOME/.local/share/fcitx5/rime" \
@@ -18,8 +19,15 @@ install -m 755 "$REPO/bin/auto-power-profile" "$HOME/.local/bin/auto-power-profi
 install -m 755 "$REPO/bin/mipad-hw-ctl" "$HOME/.local/bin/mipad-hw-ctl"
 install -m 755 "$REPO/bin/piano-osk-ctl" "$HOME/.local/bin/piano-osk-ctl"
 install -m 755 "$REPO/bin/caffeine-lock-sync" "$HOME/.local/bin/caffeine-lock-sync"
+install -m 755 "$REPO/bin/sway-launcher" "$HOME/.local/bin/sway-launcher"
+install -m 755 "$REPO/bin/sway-polkit-agent" "$HOME/.local/bin/sway-polkit-agent"
+install -m 755 "$REPO/bin/sway-screenshot" "$HOME/.local/bin/sway-screenshot"
+install -m 755 "$REPO/bin/sway-session-lock" "$HOME/.local/bin/sway-session-lock"
+install -m 755 "$REPO/bin/swaybar-status" "$HOME/.local/bin/swaybar-status"
 install -m 644 "$REPO/home/.config/systemd/user/auto-power-profile.service" "$HOME/.config/systemd/user/auto-power-profile.service"
 install -m 644 "$REPO/home/.config/systemd/user/caffeine-lock-sync.service" "$HOME/.config/systemd/user/caffeine-lock-sync.service"
+install -m 644 "$REPO/home/.config/sway/config" "$HOME/.config/sway/config"
+install -m 644 "$REPO/home/.config/sway/common.conf" "$HOME/.config/sway/common.conf"
 install -m 644 "$REPO/home/.config/tmux/tmux.conf" "$HOME/.config/tmux/tmux.conf"
 install -m 644 "$REPO/home/.config/foot/foot.ini" "$HOME/.config/foot/foot.ini"
 install -m 644 "$REPO/home/.config/foot/ubuntu-palette.ini" "$HOME/.config/foot/ubuntu-palette.ini"

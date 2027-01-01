@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Start a single graphical Polkit authentication agent strictly for a standalone Sway session.
+# Guarantees:
+# 1. Never starts if polkit-gnome-authentication-agent-1 is not installed.
+# 2. Never displaces GNOME Shell's built-in Polkit agent if Sway runs inside a GDM/GNOME login session.
+# 3. Ensures at most one agent per Sway session via an exclusive flock lockfile.
+# 4. Terminates the agent cleanly when this Sway compositor shuts down.
+
+AGENT_BIN="/usr/lib/policykit-1-gnome/polkit-gnome-authentication-agent-1"
+
+if [[ ! -x "$AGENT_BIN" ]]; then
+    exit 0
+fi
+
+if [[ -z "${SWAYSOCK:-}" || -z "${WAYLAND_DISPLAY:-}" ]]; then
+    exit 0
+fi
+
+# Never register a competing Polkit agent in a login session owned by GDM/GNOME.
+if [[ -n "${XDG_SESSION_ID:-}" ]] && command -v loginctl >/dev/null 2>&1; then
+    session_service="$(loginctl show-session "$XDG_SESSION_ID" -p Service --value 2>/dev/null || true)"
+    session_desktop="$(loginctl show-session "$XDG_SESSION_ID" -p Desktop --value 2>/dev/null || true)"
+    case "$session_service" in
+        gdm|gdm-*)
+            exit 0
+            ;;
+    esac
+    case "${session_desktop,,}" in
+        *gnome*|ubuntu*)
+            exit 0
+            ;;
+    esac
+fi
+
+runtime_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+lock_dir="$runtime_dir/sway-polkit-agent"
+mkdir -p -m 700 "$lock_dir"
+chmod 700 "$lock_dir"
+
+scope_key="${XDG_SESSION_ID:-$SWAYSOCK}"
+scope_hash="$(printf '%s' "$scope_key" | sha256sum | cut -c1-16)"
+lock_file="$lock_dir/$scope_hash.lock"
+
+exec 9>"$lock_file"
+if ! flock -n 9; then
+    # Another Polkit agent instance is already active for this Sway session.
+    exit 0
+fi
+
+agent_pid=""
+shutdown_pid=""
+cleanup() {
+    if [[ -n "$shutdown_pid" ]]; then
+        kill "$shutdown_pid" 2>/dev/null || true
+        wait "$shutdown_pid" 2>/dev/null || true
+    fi
+    if [[ -n "$agent_pid" ]]; then
+        kill "$agent_pid" 2>/dev/null || true
+        wait "$agent_pid" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT INT TERM HUP
+
+"$AGENT_BIN" &
+agent_pid=$!
+
+if command -v swaymsg >/dev/null 2>&1; then
+    swaymsg --monitor --type subscribe '["shutdown"]' >/dev/null 2>&1 &
+    shutdown_pid=$!
+    wait -n "$agent_pid" "$shutdown_pid" 2>/dev/null || true
+else
+    wait "$agent_pid" 2>/dev/null || true
+fi

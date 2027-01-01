@@ -75,3 +75,15 @@ keyd
 vlc
 foliate
 flatpak
+
+# Sway Wayland session (standalone TTY session parity with ThinkPad)
+sway
+wmenu
+wofi
+swaylock
+swayidle
+grim
+slurp
+swappy
+policykit-1-gnome
+jq

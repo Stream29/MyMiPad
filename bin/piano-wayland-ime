@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Shared Wayland IME argument helper for Chromium/Electron launchers.
+# Source this file from Bash wrappers; do not execute directly.
+
+piano_wayland_ime_should_inject() {
+  [[ "${PIANO_WAYLAND_IME:-1}" != "0" ]] || return 1
+  [[ "${XDG_SESSION_TYPE:-}" == "wayland" && -n "${WAYLAND_DISPLAY:-}" ]] || return 1
+  return 0
+}
+
+piano_wayland_ime_build_args() {
+  local -n _pwi_out="$1"
+  shift
+
+  _pwi_out=()
+
+  if ! piano_wayland_ime_should_inject; then
+    return 0
+  fi
+
+  local has_ozone_platform=0
+  local has_ozone_hint=0
+  local has_enable_wayland_ime=0
+  local has_wayland_tv_version=0
+  local skip_all=0
+
+  local expect_value=""
+  local arg
+  for arg in "$@"; do
+    if [[ -n "$expect_value" ]]; then
+      if [[ "$arg" == "--" ]]; then
+        skip_all=1
+        expect_value=""
+        break
+      fi
+      case "$expect_value" in
+        ozone-platform)
+          has_ozone_platform=1
+          if [[ "$arg" != "wayland" ]]; then
+            skip_all=1
+          fi
+          ;;
+        ozone-platform-hint)
+          has_ozone_hint=1
+          if [[ "$arg" != "wayland" && "$arg" != "auto" ]]; then
+            skip_all=1
+          fi
+          ;;
+        wayland-text-input-version)
+          has_wayland_tv_version=1
+          if [[ "$arg" != "3" ]]; then
+            skip_all=1
+          fi
+          ;;
+      esac
+      expect_value=""
+      continue
+    fi
+
+    if [[ "$arg" == "--" ]]; then
+      break
+    fi
+
+    case "$arg" in
+      --headless|--headless=*|--version|--help|-h)
+        skip_all=1
+        ;;
+      --ozone-platform)
+        has_ozone_platform=1
+        expect_value="ozone-platform"
+        ;;
+      --ozone-platform=*)
+        has_ozone_platform=1
+        if [[ "${arg#*=}" != "wayland" ]]; then
+          skip_all=1
+        fi
+        ;;
+      --ozone-platform-hint)
+        has_ozone_hint=1
+        expect_value="ozone-platform-hint"
+        ;;
+      --ozone-platform-hint=*)
+        has_ozone_hint=1
+        local _pwi_hint="${arg#*=}"
+        if [[ "$_pwi_hint" != "wayland" && "$_pwi_hint" != "auto" ]]; then
+          skip_all=1
+        fi
+        ;;
+      --enable-wayland-ime)
+        has_enable_wayland_ime=1
+        ;;
+      --enable-wayland-ime=*)
+        has_enable_wayland_ime=1
+        case "${arg#*=}" in
+          1|true|TRUE|yes|YES|on|ON)
+            ;;
+          *)
+            skip_all=1
+            ;;
+        esac
+        ;;
+      --disable-wayland-ime)
+        has_enable_wayland_ime=1
+        skip_all=1
+        ;;
+      --wayland-text-input-version)
+        has_wayland_tv_version=1
+        expect_value="wayland-text-input-version"
+        ;;
+      --wayland-text-input-version=*)
+        has_wayland_tv_version=1
+        if [[ "${arg#*=}" != "3" ]]; then
+          skip_all=1
+        fi
+        ;;
+    esac
+  done
+
+  if [[ -n "$expect_value" ]]; then
+    skip_all=1
+  fi
+
+  if (( skip_all )); then
+    return 0
+  fi
+
+  if (( !has_ozone_platform && !has_ozone_hint )); then
+    _pwi_out+=(--ozone-platform=wayland)
+  fi
+  if (( !has_enable_wayland_ime )); then
+    _pwi_out+=(--enable-wayland-ime)
+  fi
+  if (( !has_wayland_tv_version )); then
+    _pwi_out+=(--wayland-text-input-version=3)
+  fi
+}

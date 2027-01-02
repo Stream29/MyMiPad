@@ -1,18 +1,34 @@
 #!/usr/bin/env python3
-"""User-space installer, switcher, rollback, and settings bridge for Piano OSK."""
+"""User-space narrow installer, switcher, rollback, #90 preset tool, and settings bridge for Piano OSK."""
 
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
+import math
 import os
 import re
+import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+
+try:
+    import gi
+
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib
+
+    _HAS_GIO = True
+except Exception:  # pragma: no cover - fallback handled via gsettings CLI
+    Gio = None  # type: ignore[assignment]
+    GLib = None  # type: ignore[assignment]
+    _HAS_GIO = False
 
 PIANO_UUID = "piano-osk@device-management"
 OLD_KIMPANEL = "kimpanel@kde.org"
@@ -20,11 +36,8 @@ OLD_OSK = "osk-tablet@tablet-linux"
 MANAGED_UUIDS = (PIANO_UUID, OLD_KIMPANEL, OLD_OSK)
 
 SCHEMA_ID = "org.gnome.shell.extensions.piano-osk"
-EXT_ROOT = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))) / "gnome-shell/extensions"
-EXT_DIR = EXT_ROOT / PIANO_UUID
-SCHEMA_DIR = EXT_DIR / "schemas"
-STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "piano-osk"
-BACKUP_FILE = STATE_DIR / "switch-backup.json"
+FOCUS_DBUS_PATH = "/org/fcitx/Fcitx5/PianoFocus"
+FOCUS_DBUS_IFACE = "org.deviceManagement.PianoFocus1"
 
 BOOL_KEYS = frozenset({
     "number-row",
@@ -36,17 +49,50 @@ BOOL_KEYS = frozenset({
     "panel-osk-toggle",
     "touch-open-on-terminal",
     "floating-vertical",
+    "auto-open",
+    "touch-with-hardware",
+    "toolbar-expanded",
+    "password-number-row",
+    "clipboard-suggestion",
+    "voice-button",
+    "floating",
 })
 
-INT_KEYS = frozenset({
-    "height-landscape",
-    "height-portrait",
-    "space-hold-ms",
-    "space-step-px",
-    "candidate-font-size",
-})
+INT_KEY_RANGES: dict[str, tuple[int, int]] = {
+    "height-landscape": (20, 50),
+    "height-portrait": (20, 50),
+    "space-step-px": (8, 32),
+    "candidate-font-size": (14, 24),
+    "split-gap-percent": (10, 30),
+}
 
-SCHEMA_KEYS = BOOL_KEYS | INT_KEYS
+INT_KEYS = frozenset(INT_KEY_RANGES.keys())
+VARIANT_KEYS = frozenset({"floating-position"})
+SCHEMA_KEYS = BOOL_KEYS | INT_KEYS | VARIANT_KEYS
+
+# Deprecated keys retained in XML for schema compatibility only; never exposed in CLI/UI.
+DEPRECATED_KEYS = frozenset({"space-hold-ms"})
+
+# Internal #90 one-time preset migration keys (triggered ONLY by explicit `preset-apply`;
+# extension enable() never auto-applies this preset or overwrites a rollback).
+PRESET_APPLIED_KEY = "android90-preset-applied"
+PRESET_BACKUP_KEY = "android90-preset-backup"
+ANDROID90_PRESET_VALUES: dict[str, tuple[str, bool | int]] = {
+    "number-row": ("b", False),
+    "height-portrait": ("i", 25),
+    "height-landscape": ("i", 39),
+    "space-step-px": ("i", 10),
+}
+ALLOWED_FLOATING_ORIENTATIONS = frozenset({"portrait", "landscape"})
+
+READINESS_SCOPE_NOTE = (
+    "Readiness check only (extension ACTIVE / D-Bus owner / install presence). "
+    "Does NOT establish functional or on-device business acceptance; "
+    "run live app and privacy verification separately."
+)
+
+COMPLETED_BRIDGE_ROLLBACK_STATES = frozenset({"removed", "restored"})
+VALID_BRIDGE_MANIFEST_STATES = frozenset({"pending", "installed", "pending_so_cleanup", "removed", "restored"})
 
 # GNOME Shell ExtensionState enum values
 STATE_ACTIVE = 1
@@ -57,6 +103,143 @@ STATE_DOWNLOADING = 5
 STATE_INITIALIZING = 6
 STATE_DEACTIVATING = 7
 STATE_ACTIVATING = 8
+
+
+def _xdg_data_home() -> Path:
+    return Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local/share"))
+
+
+def _xdg_state_home() -> Path:
+    return Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state"))
+
+
+def _xdg_cache_home() -> Path:
+    return Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+
+
+def _prefix_dir() -> Path:
+    return Path(os.environ.get("PIANO_OSK_PREFIX") or (Path.home() / ".local"))
+
+
+def _ext_root() -> Path:
+    return _xdg_data_home() / "gnome-shell/extensions"
+
+
+def _ext_dir() -> Path:
+    return _ext_root() / PIANO_UUID
+
+
+def _schema_dir() -> Path:
+    override = os.environ.get("PIANO_OSK_SCHEMA_DIR")
+    if override:
+        return Path(override)
+    return _ext_dir() / "schemas"
+
+
+def _state_dir() -> Path:
+    return _xdg_state_home() / "piano-osk"
+
+
+def _backup_file() -> Path:
+    return _state_dir() / "switch-backup.json"
+
+
+def _bridge_manifest_file() -> Path:
+    return _state_dir() / "bridge-manifest.json"
+
+
+def _focus_addon_conf() -> Path:
+    return _xdg_data_home().resolve() / "fcitx5/addon/pianofocus.conf"
+
+
+def _focus_lib_path() -> Path:
+    return _prefix_dir().resolve() / "lib/piano-osk/libpianofocus.so"
+
+
+def _bridge_allowed_targets() -> dict[str, Path]:
+    """Fixed allowlist of user-space files the focus bridge installer/rollback may touch."""
+    return {
+        "addon_conf": _focus_addon_conf(),
+        "library": _focus_lib_path(),
+    }
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _ensure_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+
+
+def _atomic_write_bytes(path: Path, data: bytes, *, mode: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_symlink(target: str, path: Path) -> None:
+    """Atomically create or replace a symlink via a same-directory temporary symlink + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    for _ in range(64):
+        cand = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        try:
+            os.symlink(target, cand)
+            tmp_path = cand
+            break
+        except FileExistsError:
+            continue
+    if tmp_path is None:
+        raise FileExistsError(f"Could not allocate temporary symlink path in {path.parent}")
+    try:
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _save_bridge_manifest(manifest: dict[str, object]) -> None:
+    _ensure_private_dir(_state_dir())
+    payload = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    _atomic_write_bytes(_bridge_manifest_file(), payload, mode=0o600)
+
+
+def _load_bridge_manifest() -> dict[str, object] | None:
+    mf = _bridge_manifest_file()
+    if not mf.exists():
+        return None
+    raw = json.loads(mf.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise RuntimeError(f"Invalid bridge manifest in {mf}: expected JSON object")
+    return raw
 
 
 def _run(argv: list[str], *, timeout: float = 10.0) -> subprocess.CompletedProcess:
@@ -135,6 +318,22 @@ def _dbus_impanel_introspect_ok() -> bool:
     return "interface org.kde.impanel {" in res.stdout and "interface org.kde.impanel2 {" in res.stdout
 
 
+def _dbus_focus_bridge_introspect_ok() -> bool | None:
+    has_fcitx = _dbus_name_has_owner("org.fcitx.Fcitx5")
+    if has_fcitx is None:
+        return None
+    if not has_fcitx:
+        return False
+    res = _run([
+        "gdbus", "introspect", "--session",
+        "--dest", "org.fcitx.Fcitx5",
+        "--object-path", FOCUS_DBUS_PATH,
+    ], timeout=3.0)
+    if res.returncode != 0:
+        return False
+    return f"interface {FOCUS_DBUS_IFACE} {{" in res.stdout
+
+
 def _fcitx_current_ui() -> str | None:
     if not _dbus_name_has_owner("org.fcitx.Fcitx5"):
         return None
@@ -185,8 +384,9 @@ def _save_backup() -> dict:
         "enabled": {u: (u in enabled) for u in MANAGED_UUIDS},
         "disabled": {u: (u in disabled) for u in MANAGED_UUIDS},
     }
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    BACKUP_FILE.write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
+    state_dir = _state_dir()
+    state_dir.mkdir(parents=True, exist_ok=True)
+    _backup_file().write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
     return snap
 
 
@@ -211,6 +411,7 @@ def _find_source_dir(explicit: str | None) -> Path:
     script_repo = Path(__file__).resolve().parent.parent
     candidates.extend([
         script_repo / "piano-osk",
+        Path.home() / "ACodeSpace/push/DeviceManagement/MyMiPad/piano-osk",
         Path.home() / "ACodeSpace/push/MyMiPad/piano-osk",
         Path.home() / "ACodeSpace/fork/piano-osk",
     ])
@@ -223,15 +424,20 @@ def _find_source_dir(explicit: str | None) -> Path:
 
 
 def cmd_install(source_arg: str | None = None) -> int:
+    """Atomically install only the piano-osk GNOME Shell extension and compile its schema."""
     src = _find_source_dir(source_arg)
-    EXT_ROOT.mkdir(parents=True, exist_ok=True)
-    stage = Path(tempfile.mkdtemp(prefix=f".{PIANO_UUID}.stage.", dir=str(EXT_ROOT)))
+    ext_root = _ext_root()
+    ext_dir = _ext_dir()
+    ext_root.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=f".{PIANO_UUID}.stage.", dir=str(ext_root)))
     backup: Path | None = None
     try:
         shutil.copytree(src / "extension", stage, dirs_exist_ok=True)
         for doc in ("COPYING", "NOTICE"):
             if (src / doc).is_file():
                 shutil.copy2(src / doc, stage / doc)
+        if (src / "LICENSES").is_dir():
+            shutil.copytree(src / "LICENSES", stage / "LICENSES", dirs_exist_ok=True)
         compiled = stage / "schemas/gschemas.compiled"
         compiled.unlink(missing_ok=True)
 
@@ -239,21 +445,596 @@ def cmd_install(source_arg: str | None = None) -> int:
         if res.returncode != 0:
             raise RuntimeError(f"glib-compile-schemas failed: {res.stderr.strip()}")
 
-        if EXT_DIR.exists() or EXT_DIR.is_symlink():
-            backup = EXT_ROOT / f"{PIANO_UUID}.old.{os.getpid()}"
-            EXT_DIR.rename(backup)
+        if ext_dir.exists() or ext_dir.is_symlink():
+            backup = ext_root / f"{PIANO_UUID}.old.{os.getpid()}"
+            ext_dir.rename(backup)
 
-        stage.rename(EXT_DIR)
+        stage.rename(ext_dir)
         if backup and backup.exists():
             shutil.rmtree(backup, ignore_errors=True)
-        print(f"Installed {PIANO_UUID} -> {EXT_DIR}")
+        print(f"Installed {PIANO_UUID} -> {ext_dir} (piano-osk extension only)")
         return 0
     except Exception as exc:
         print(f"Install failed: {exc}", file=sys.stderr)
         shutil.rmtree(stage, ignore_errors=True)
-        if backup and backup.exists() and not EXT_DIR.exists():
-            backup.rename(EXT_DIR)
+        if backup and backup.exists() and not ext_dir.exists():
+            backup.rename(ext_dir)
         return 1
+
+
+def _is_library_mapped_in_fcitx5(lib_path: Path, *, proc_root: Path | None = None) -> bool:
+    target = str(lib_path.resolve())
+    raw_path = os.path.abspath(str(lib_path))
+    root = proc_root if proc_root is not None else Path("/proc")
+    if not root.is_dir():
+        return False
+    for entry in root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+            if comm != "fcitx5":
+                continue
+            maps = (entry / "maps").read_text(encoding="utf-8", errors="ignore")
+            for line in maps.splitlines():
+                parts = line.strip().split(None, 5)
+                if len(parts) == 6:
+                    mapped = parts[5].strip()
+                    if mapped in {target, raw_path}:
+                        return True
+        except OSError:
+            continue
+    return False
+
+
+def _install_bridge_from_stage(stage_root: Path) -> list[Path]:
+    """Install ONLY the fixed bridge allowlist from stage_root and persist bridge-manifest.json."""
+    allowed = _bridge_allowed_targets()
+    staged_payloads: dict[str, tuple[Path, bytes, int, str]] = {}
+    for role in ("library", "addon_conf"):
+        dest = allowed[role]
+        staged = stage_root / dest.relative_to("/")
+        if not staged.is_file() or staged.is_symlink():
+            raise RuntimeError(f"Expected staged bridge artifact for {role} not found: {staged}")
+        data = staged.read_bytes()
+        mode = stat.S_IMODE(staged.stat().st_mode)
+        staged_payloads[role] = (dest, data, mode, _sha256_bytes(data))
+
+    prev_files: dict[str, object] = {}
+    prev_manifest = _load_bridge_manifest()
+    if prev_manifest is not None:
+        files_obj = prev_manifest.get("files")
+        if not isinstance(files_obj, dict):
+            raise RuntimeError(
+                f"Corrupt bridge manifest {_bridge_manifest_file()}: missing 'files' object. "
+                f"Refusing to overwrite original backups; inspect or recover with `piano-osk-ctl rollback-bridge`."
+            )
+        # B3-1: Validate all required roles & entry schemas BEFORE touching any backups.
+        allowed_roles = ("library", "addon_conf")
+        for req_role in allowed_roles:
+            if req_role not in files_obj or not isinstance(files_obj[req_role], dict):
+                raise RuntimeError(
+                    f"Corrupt bridge manifest {_bridge_manifest_file()}: missing or invalid entry for '{req_role}'. "
+                    f"Refusing to overwrite original backups; inspect or recover with `piano-osk-ctl rollback-bridge`."
+                )
+            pe = files_obj[req_role]
+            status_val = pe.get("status")
+            if not isinstance(status_val, str) or status_val not in VALID_BRIDGE_MANIFEST_STATES:
+                raise RuntimeError(
+                    f"Corrupt bridge manifest {_bridge_manifest_file()}: invalid status for '{req_role}'. "
+                    f"Refusing to overwrite original backups."
+                )
+            if pe.get("path") != str(allowed[req_role]):
+                raise RuntimeError(
+                    f"Corrupt bridge manifest {_bridge_manifest_file()}: path mismatch for '{req_role}' "
+                    f"(manifest={pe.get('path')!r}, expected={str(allowed[req_role])!r})."
+                )
+            if status_val not in COMPLETED_BRIDGE_ROLLBACK_STATES:
+                if not isinstance(pe.get("existed_before"), bool):
+                    raise RuntimeError(
+                        f"Corrupt bridge manifest {_bridge_manifest_file()}: missing boolean existed_before for '{req_role}'."
+                    )
+                if pe.get("existed_before") and not pe.get("orig_is_symlink"):
+                    if not isinstance(pe.get("backup_file"), str) or not pe.get("backup_file"):
+                        raise RuntimeError(
+                            f"Corrupt bridge manifest {_bridge_manifest_file()}: missing backup_file for '{req_role}'."
+                        )
+        prev_files = files_obj  # type: ignore[assignment]
+
+    manifest_files: dict[str, dict[str, object]] = {}
+    for role in ("library", "addon_conf"):
+        dest, _, _, new_hash = staged_payloads[role]
+        prev_entry = prev_files.get(role) if isinstance(prev_files.get(role), dict) else None
+        # B3: Preserve original pre-install backup & ownership when retrying after either
+        # a completed install OR an interrupted pending install. Any unrecognized state under
+        # an active pending manifest is explicitly rejected so original backups can never be clobbered.
+        reuse_prev = False
+        verified_cur_hash: str | None = None
+        if (
+            isinstance(prev_entry, dict)
+            and prev_entry.get("status") not in COMPLETED_BRIDGE_ROLLBACK_STATES
+            and prev_entry.get("path") == str(dest)
+        ):
+            is_pending = prev_entry.get("status") == "pending"
+            if dest.is_file() and not dest.is_symlink():
+                cur_hash = _sha256_file(dest)
+                known_hashes = {
+                    h for h in (
+                        prev_entry.get("installed_sha256"),
+                        prev_entry.get("pending_sha256") if is_pending else None,
+                        prev_entry.get("orig_sha256") if is_pending else None,
+                    )
+                    if isinstance(h, str) and h
+                }
+                if cur_hash in known_hashes:
+                    reuse_prev = True
+                    verified_cur_hash = cur_hash
+                elif is_pending:
+                    raise RuntimeError(
+                        f"Refusing to overwrite {dest}: pending bridge manifest exists for {role}, "
+                        f"but current file hash ({cur_hash[:12]}) matches neither original nor pending artifact. "
+                        f"Run `piano-osk-ctl rollback-bridge` or inspect state first."
+                    )
+            elif (
+                is_pending
+                and prev_entry.get("orig_is_symlink") is True
+                and dest.is_symlink()
+                and os.readlink(dest) == prev_entry.get("orig_symlink_target")
+            ):
+                reuse_prev = True
+            elif (
+                is_pending
+                and not prev_entry.get("existed_before", False)
+                and not dest.exists()
+                and not dest.is_symlink()
+            ):
+                reuse_prev = True
+            elif is_pending:
+                raise RuntimeError(
+                    f"Refusing to overwrite {dest}: pending bridge manifest exists for {role}, "
+                    f"but target state (symlink/missing) does not match recorded original or pending state. "
+                    f"Run `piano-osk-ctl rollback-bridge` or inspect state first."
+                )
+        if reuse_prev and isinstance(prev_entry, dict):
+            # Preserve current on-disk verified hash in installed_sha256 while transitioning
+            # to the new pending_sha256 so a second crash before writing the new artifact
+            # still recognizes the current file for both retry and rollback.
+            retained_installed = verified_cur_hash or prev_entry.get("installed_sha256")
+            entry: dict[str, object] = {
+                "role": role,
+                "path": str(dest),
+                "existed_before": bool(prev_entry.get("existed_before", False)),
+                "orig_sha256": prev_entry.get("orig_sha256"),
+                "orig_mode": prev_entry.get("orig_mode"),
+                "orig_is_symlink": bool(prev_entry.get("orig_is_symlink", False)),
+                "orig_symlink_target": prev_entry.get("orig_symlink_target"),
+                "backup_file": prev_entry.get("backup_file"),
+                "owned_by_install": True,
+                "status": "pending",
+                "pending_sha256": new_hash,
+                "installed_sha256": retained_installed,
+            }
+        elif dest.is_symlink():
+            entry = {
+                "role": role,
+                "path": str(dest),
+                "existed_before": True,
+                "orig_sha256": None,
+                "orig_mode": None,
+                "orig_is_symlink": True,
+                "orig_symlink_target": os.readlink(dest),
+                "backup_file": None,
+                "owned_by_install": True,
+                "status": "pending",
+                "pending_sha256": new_hash,
+                "installed_sha256": None,
+            }
+        elif dest.is_file():
+            orig_bytes = dest.read_bytes()
+            orig_mode = stat.S_IMODE(dest.stat().st_mode)
+            backup_rel = f"bridge-backups/{role}"
+            _ensure_private_dir(_state_dir())
+            _ensure_private_dir(_state_dir() / "bridge-backups")
+            _atomic_write_bytes(_state_dir() / backup_rel, orig_bytes, mode=0o600)
+            entry = {
+                "role": role,
+                "path": str(dest),
+                "existed_before": True,
+                "orig_sha256": _sha256_bytes(orig_bytes),
+                "orig_mode": orig_mode,
+                "orig_is_symlink": False,
+                "orig_symlink_target": None,
+                "backup_file": backup_rel,
+                "owned_by_install": True,
+                "status": "pending",
+                "pending_sha256": new_hash,
+                "installed_sha256": None,
+            }
+        else:
+            entry = {
+                "role": role,
+                "path": str(dest),
+                "existed_before": False,
+                "orig_sha256": None,
+                "orig_mode": None,
+                "orig_is_symlink": False,
+                "orig_symlink_target": None,
+                "backup_file": None,
+                "owned_by_install": True,
+                "status": "pending",
+                "pending_sha256": new_hash,
+                "installed_sha256": None,
+            }
+        manifest_files[role] = entry
+
+    manifest: dict[str, object] = {
+        "version": 1,
+        "pending_so_cleanup": False,
+        "files": manifest_files,
+    }
+    # Atomically persist recovery manifest BEFORE writing target files.
+    _save_bridge_manifest(manifest)
+
+    installed_files: list[Path] = []
+    # Install library first, then addon_conf; each write uses temp+os.replace so mapped .so is never truncated.
+    for role in ("library", "addon_conf"):
+        dest, data, mode, new_hash = staged_payloads[role]
+        _atomic_write_bytes(dest, data, mode=mode)
+        entry = manifest_files[role]
+        entry["installed_sha256"] = new_hash
+        entry["status"] = "installed"
+        entry.pop("pending_sha256", None)
+        _save_bridge_manifest(manifest)
+        installed_files.append(dest)
+
+    return installed_files
+
+
+def cmd_install_bridge(source_arg: str | None = None, *, dry_run: bool = False) -> int:
+    """Build, unit-test, and install only P/fcitx5-focus-bridge into user prefix."""
+    src = _find_source_dir(source_arg)
+    bridge_src = src / "fcitx5-focus-bridge"
+    if not (bridge_src / "CMakeLists.txt").is_file():
+        print(f"Missing fcitx5-focus-bridge/CMakeLists.txt under {src}", file=sys.stderr)
+        return 1
+
+    prefix = _prefix_dir().resolve()
+    cache_root = _xdg_cache_home().resolve() / "piano-osk"
+    build_dir = cache_root / "build-focus"
+    datadir = _xdg_data_home().resolve()
+    lib_install_dir = prefix / "lib/piano-osk"
+    configure_cmd = [
+        "cmake",
+        "-S", str(bridge_src),
+        "-B", str(build_dir),
+        "-G", "Ninja",
+        "-DCMAKE_BUILD_TYPE=Release",
+        f"-DCMAKE_INSTALL_PREFIX={prefix}",
+        f"-DCMAKE_INSTALL_DATADIR={datadir}",
+        "-DCMAKE_INSTALL_LIBDIR=lib",
+        f"-DPIANO_FOCUS_LIB_INSTALL_DIR={lib_install_dir}",
+        "-DBUILD_TESTING=ON",
+    ]
+    build_cmd = ["cmake", "--build", str(build_dir), "--parallel", "2"]
+    test_cmd = ["ctest", "--test-dir", str(build_dir), "--output-on-failure", "--no-tests=error"]
+    install_cmd = ["cmake", "--install", str(build_dir)]
+
+    if dry_run:
+        for step in (configure_cmd, build_cmd, test_cmd, install_cmd):
+            print("[dry-run]", " ".join(step))
+        print(
+            f"[dry-run] Allowed install targets: {_focus_addon_conf()}, {_focus_lib_path()} "
+            f"(manifest: {_bridge_manifest_file()}; fcitx5-focus-bridge only, does not modify input method configs)"
+        )
+        return 0
+
+    for step in (configure_cmd, build_cmd, test_cmd):
+        res = subprocess.run(step, check=False)
+        if res.returncode != 0:
+            return res.returncode
+
+    # Stage install first so an active libpianofocus.so mapping is atomically replaced, never truncated in-place.
+    cache_root.mkdir(parents=True, exist_ok=True)
+    stage_root = Path(tempfile.mkdtemp(prefix="pianofocus-stage.", dir=str(cache_root)))
+    try:
+        env = os.environ.copy()
+        env["DESTDIR"] = str(stage_root)
+        res = subprocess.run(install_cmd, env=env, check=False)
+        if res.returncode != 0:
+            return res.returncode
+
+        installed_files = _install_bridge_from_stage(stage_root)
+
+        print(
+            "Installed fcitx5-focus-bridge (narrow scope only): "
+            + ", ".join(str(p) for p in installed_files)
+        )
+        print(f"Recorded bridge install manifest: {_bridge_manifest_file()}")
+        print(
+            "Note: the new shared library is loaded on the next normal Fcitx5 startup "
+            "(ReloadConfig does not replace an already mapped .so)."
+        )
+        return 0
+    finally:
+        shutil.rmtree(stage_root, ignore_errors=True)
+
+
+def _verified_bridge_entry_hash(path: Path, entry: dict[str, object]) -> str | None:
+    """Return the verified on-disk SHA-256 if `path` is a manifest-owned regular file, else None."""
+    if entry.get("owned_by_install") is False:
+        return None
+    if path.is_symlink() or not path.is_file():
+        return None
+    status = entry.get("status")
+    cur_hash = _sha256_file(path)
+    if status in {"pending", "pending_so_cleanup"}:
+        allowed_hashes = {
+            h
+            for h in (entry.get("pending_sha256"), entry.get("installed_sha256"), entry.get("orig_sha256"))
+            if isinstance(h, str) and h
+        }
+        return cur_hash if cur_hash in allowed_hashes else None
+    expected = entry.get("installed_sha256")
+    return cur_hash if (isinstance(expected, str) and bool(expected) and cur_hash == expected) else None
+
+
+def _bridge_entry_matches_ownership(path: Path, entry: dict[str, object]) -> bool:
+    if entry.get("owned_by_install") is False:
+        return False
+    status = entry.get("status")
+    if path.is_symlink():
+        if status in {"pending", "pending_so_cleanup"} and entry.get("orig_is_symlink"):
+            return os.readlink(path) == entry.get("orig_symlink_target")
+        return False
+    return _verified_bridge_entry_hash(path, entry) is not None
+
+
+def _rollback_bridge_owned_file(path: Path, entry: dict[str, object]) -> tuple[str, Path | None]:
+    """Remove or restore a verified manifest-owned file. Returns (action, backup_path_to_cleanup)."""
+    if entry.get("existed_before"):
+        if entry.get("orig_is_symlink") and isinstance(entry.get("orig_symlink_target"), str):
+            target = str(entry["orig_symlink_target"])
+            _atomic_symlink(target, path)
+            return "restored-symlink", None
+        backup_rel = entry.get("backup_file")
+        if not isinstance(backup_rel, str) or not backup_rel:
+            return "conflict-no-backup", None
+        backup_root = (_state_dir() / "bridge-backups").resolve()
+        backup_path = (_state_dir() / backup_rel).resolve()
+        if backup_path.parent != backup_root or not backup_path.is_file() or backup_path.is_symlink():
+            return "conflict-no-backup", None
+        orig_bytes = backup_path.read_bytes()
+        orig_hash = entry.get("orig_sha256")
+        if isinstance(orig_hash, str) and orig_hash and _sha256_bytes(orig_bytes) != orig_hash:
+            return "conflict-corrupt-backup", None
+        orig_mode = entry.get("orig_mode")
+        mode_val = int(orig_mode) if isinstance(orig_mode, int) else 0o644
+        _atomic_write_bytes(path, orig_bytes, mode=mode_val)
+        return "restored", backup_path
+
+    path.unlink()
+    return "removed", None
+
+
+def cmd_rollback_bridge(*, dry_run: bool = False, proc_root: Path | None = None) -> int:
+    """Rollback ONLY manifest-recorded, allowlisted bridge files owned by this installer."""
+    mf_path = _bridge_manifest_file()
+    if not mf_path.exists():
+        msg = (
+            f"No bridge install manifest found at {mf_path}; "
+            "nothing to roll back (refusing to delete untracked files or parse Library= from .conf)."
+        )
+        print(f"[dry-run] {msg}" if dry_run else msg)
+        return 0
+
+    try:
+        manifest = _load_bridge_manifest()
+    except (OSError, json.JSONDecodeError, RuntimeError) as exc:
+        print(f"Cannot roll back bridge: failed to read manifest {mf_path}: {exc}", file=sys.stderr)
+        return 1
+
+    assert manifest is not None
+    files_obj = manifest.get("files")
+    if not isinstance(files_obj, dict) or not files_obj:
+        print(f"Cannot roll back bridge: manifest {mf_path} has missing or empty 'files' map.", file=sys.stderr)
+        return 1
+
+    allowed = _bridge_allowed_targets()
+    # Reject any manifest entry outside the fixed bridge allowlist BEFORE modifying or deleting anything.
+    validated_entries: dict[str, tuple[Path, dict[str, object]]] = {}
+    for role, entry in files_obj.items():
+        if role not in allowed:
+            print(
+                f"Refusing bridge rollback: manifest contains path/role outside allowed targets: {role!r}",
+                file=sys.stderr,
+            )
+            return 1
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            print(f"Refusing bridge rollback: malformed manifest entry for {role!r}", file=sys.stderr)
+            return 1
+        status_val = entry.get("status")
+        if status_val is not None and status_val not in VALID_BRIDGE_MANIFEST_STATES:
+            print(f"Refusing bridge rollback: malformed status {status_val!r} for {role!r}", file=sys.stderr)
+            return 1
+        if status_val == "restored" and not entry.get("existed_before"):
+            print(
+                f"Refusing bridge rollback: inconsistent status 'restored' with existed_before=False for {role!r}",
+                file=sys.stderr,
+            )
+            return 1
+        raw_path = Path(entry["path"])
+        norm_path = Path(os.path.normpath(str(raw_path)))
+        if (
+            not raw_path.is_absolute()
+            or norm_path != allowed[role]
+            or (raw_path.parent.exists() and raw_path.parent.resolve() != allowed[role].parent)
+        ):
+            print(
+                f"Refusing bridge rollback: manifest path {raw_path} is outside allowed target {allowed[role]}",
+                file=sys.stderr,
+            )
+            return 1
+        if raw_path.is_symlink() and status_val not in COMPLETED_BRIDGE_ROLLBACK_STATES:
+            legit_pending_symlink = (
+                status_val == "pending"
+                and bool(entry.get("existed_before"))
+                and bool(entry.get("orig_is_symlink"))
+                and isinstance(entry.get("orig_symlink_target"), str)
+                and os.readlink(raw_path) == entry.get("orig_symlink_target")
+            )
+            if not legit_pending_symlink:
+                print(
+                    f"Refusing bridge rollback: {raw_path} is an unowned or escaped symlink",
+                    file=sys.stderr,
+                )
+                return 1
+        validated_entries[role] = (allowed[role], entry)
+
+    # Step 1: Remove/restore pianofocus.conf first (never parse Library= text from .conf).
+    if "addon_conf" in validated_entries:
+        conf_path, conf_entry = validated_entries["addon_conf"]
+        if conf_entry.get("status") in COMPLETED_BRIDGE_ROLLBACK_STATES:
+            if dry_run:
+                print(f"[dry-run] Addon descriptor already {conf_entry['status']}: {conf_path}")
+        elif not conf_path.exists() and not conf_path.is_symlink() and not conf_entry.get("existed_before"):
+            if dry_run:
+                print(f"[dry-run] Addon descriptor already absent: {conf_path}")
+            else:
+                conf_entry["status"] = "removed"
+                _save_bridge_manifest(manifest)
+                print(f"Addon descriptor already absent: {conf_path}")
+        else:
+            if not _bridge_entry_matches_ownership(conf_path, conf_entry):
+                print(
+                    f"SKIP-MODIFIED: refusing to delete {conf_path} because it no longer matches the installed "
+                    "manifest SHA-256 (never using Library= text as deletion authority; keeping library intact).",
+                    file=sys.stderr,
+                )
+                return 1
+            if dry_run:
+                verb = "restore" if conf_entry.get("existed_before") else "remove"
+                print(f"[dry-run] Would {verb} manifest-owned addon descriptor: {conf_path}")
+            else:
+                action, backup_cleanup = _rollback_bridge_owned_file(conf_path, conf_entry)
+                if action.startswith("conflict"):
+                    print(f"Refusing bridge rollback for {conf_path}: {action}", file=sys.stderr)
+                    return 1
+                conf_entry["status"] = "restored" if action in {"restored", "restored-symlink"} else "removed"
+                _save_bridge_manifest(manifest)
+                if backup_cleanup and backup_cleanup.exists():
+                    backup_cleanup.unlink()
+                print(f"{action.capitalize()} {conf_path}")
+
+    # Step 2: Remove/restore libpianofocus.so only if owned and not currently mapped in running fcitx5.
+    if "library" in validated_entries:
+        lib_path, lib_entry = validated_entries["library"]
+        if lib_entry.get("status") in COMPLETED_BRIDGE_ROLLBACK_STATES:
+            if dry_run:
+                print(f"[dry-run] Library already {lib_entry['status']}: {lib_path}")
+        elif not lib_path.exists() and not lib_path.is_symlink() and not lib_entry.get("existed_before"):
+            if dry_run:
+                print(f"[dry-run] Library already absent: {lib_path}")
+            else:
+                lib_entry["status"] = "removed"
+                manifest["pending_so_cleanup"] = False
+                _save_bridge_manifest(manifest)
+                print(f"Library already absent: {lib_path}")
+        else:
+            verified_lib_hash = _verified_bridge_entry_hash(lib_path, lib_entry)
+            if verified_lib_hash is None and not _bridge_entry_matches_ownership(lib_path, lib_entry):
+                if not dry_run:
+                    manifest["pending_so_cleanup"] = False
+                    _save_bridge_manifest(manifest)
+                print(
+                    f"SKIP-MODIFIED: refusing to delete {lib_path} because it no longer matches the installed "
+                    "manifest SHA-256.",
+                    file=sys.stderr,
+                )
+                return 1
+            if _is_library_mapped_in_fcitx5(lib_path, proc_root=proc_root):
+                if dry_run:
+                    print(
+                        f"[dry-run] Library {lib_path} is still mapped in fcitx5; "
+                        "would keep and record pending_so_cleanup=true."
+                    )
+                    return 0
+                # B3-2: Re-verify hash after /proc scan against the previously verified hash so
+                # an external modification, symlink swap, or removal during scan is unconditionally rejected.
+                if verified_lib_hash is not None:
+                    recheck_hash = _verified_bridge_entry_hash(lib_path, lib_entry)
+                    if recheck_hash != verified_lib_hash:
+                        manifest["pending_so_cleanup"] = False
+                        _save_bridge_manifest(manifest)
+                        print(
+                            f"SKIP-MODIFIED: refusing to claim {lib_path} because it changed during mapped check.",
+                            file=sys.stderr,
+                        )
+                        return 1
+                    lib_entry["installed_sha256"] = verified_lib_hash
+                elif not _bridge_entry_matches_ownership(lib_path, lib_entry):
+                    manifest["pending_so_cleanup"] = False
+                    _save_bridge_manifest(manifest)
+                    print(
+                        f"SKIP-MODIFIED: refusing to claim {lib_path} because symlink changed during mapped check.",
+                        file=sys.stderr,
+                    )
+                    return 1
+                lib_entry["status"] = "pending_so_cleanup"
+                manifest["pending_so_cleanup"] = True
+                _save_bridge_manifest(manifest)
+                print(
+                    f"Kept {lib_path} because it is still mapped in a running fcitx5 process; "
+                    f"recorded pending_so_cleanup in {mf_path}. "
+                    "Re-run `piano-osk-ctl rollback-bridge` after the next normal session restart.",
+                    file=sys.stderr,
+                )
+                return 0
+            if dry_run:
+                verb = "restore" if lib_entry.get("existed_before") else "remove"
+                print(f"[dry-run] Would {verb} manifest-owned library: {lib_path}")
+            else:
+                action, backup_cleanup = _rollback_bridge_owned_file(lib_path, lib_entry)
+                if action.startswith("conflict"):
+                    print(f"Refusing bridge rollback for {lib_path}: {action}", file=sys.stderr)
+                    return 1
+                lib_entry["status"] = "restored" if action in {"restored", "restored-symlink"} else "removed"
+                manifest["pending_so_cleanup"] = False
+                _save_bridge_manifest(manifest)
+                if backup_cleanup and backup_cleanup.exists():
+                    backup_cleanup.unlink()
+                print(f"{action.capitalize()} {lib_path}")
+
+    if dry_run:
+        return 0
+
+    all_completed = all(
+        isinstance(e, dict) and e.get("status") in COMPLETED_BRIDGE_ROLLBACK_STATES
+        for e in files_obj.values()
+    )
+    if all_completed and not manifest.get("pending_so_cleanup"):
+        mf_path.unlink(missing_ok=True)
+        print("Rolled back fcitx5-focus-bridge cleanly (no other addons touched).")
+    else:
+        _save_bridge_manifest(manifest)
+    return 0
+
+
+def cmd_install_ime(extra_args: list[str]) -> int:
+    """Delegate strictly to sibling install-piano-ime (defaults to --dry-run)."""
+    candidates = [Path(__file__).resolve().parent / "install-piano-ime"]
+    try:
+        candidates.append(_find_source_dir(None).parent / "bin/install-piano-ime")
+    except RuntimeError:
+        pass
+    helper = next((c for c in candidates if c.is_file()), None)
+    if helper is None:
+        print(f"Missing sibling helper: {candidates[0]}", file=sys.stderr)
+        return 1
+    args = list(extra_args)
+    if not any(a in {"--dry-run", "--apply", "--rollback", "-h", "--help"} for a in args):
+        args.insert(0, "--dry-run")
+    res = subprocess.run([str(helper), *args], check=False)
+    return res.returncode
 
 
 def cmd_active() -> int:
@@ -269,8 +1050,10 @@ def cmd_active() -> int:
 
 
 def cmd_enable(stage_for_relogin: bool = False) -> int:
-    if not (EXT_DIR / "metadata.json").is_file() or not (SCHEMA_DIR / "gschemas.compiled").is_file():
-        print(f"{PIANO_UUID} is not installed or schemas are not compiled in {EXT_DIR}.", file=sys.stderr)
+    ext_dir = _ext_dir()
+    schema_dir = _schema_dir()
+    if not (ext_dir / "metadata.json").is_file() or not (schema_dir / "gschemas.compiled").is_file():
+        print(f"{PIANO_UUID} is not installed or schemas are not compiled in {ext_dir}.", file=sys.stderr)
         return 4
 
     piano_info = _get_extension_info(PIANO_UUID)
@@ -340,9 +1123,13 @@ def cmd_enable(stage_for_relogin: bool = False) -> int:
 
         if not _wait_until(piano_ready, timeout_s=5.0):
             info_now = _get_extension_info(PIANO_UUID)
-            raise RuntimeError(f"{PIANO_UUID} failed activation verification: {info_now}")
+            raise RuntimeError(f"{PIANO_UUID} failed activation readiness check: {info_now}")
 
-        print(f"Enabled and verified {PIANO_UUID} (ACTIVE, impanel+impanel2 exported).")
+        print(
+            f"Enabled {PIANO_UUID}: readiness ready "
+            "(ACTIVE, org.kde.impanel+impanel2 exported; readiness check only, "
+            "not functional or on-device business acceptance)."
+        )
         return 0
     except Exception as exc:
         print(f"Switch failed ({exc}); rolling back managed extension membership...", file=sys.stderr)
@@ -388,48 +1175,366 @@ def cmd_rollback() -> int:
     return 0
 
 
-def _ensure_schema_dir() -> None:
-    if not (SCHEMA_DIR / "gschemas.compiled").is_file():
-        raise RuntimeError(f"Compiled schema missing at {SCHEMA_DIR / 'gschemas.compiled'}")
+def _ensure_schema_dir() -> Path:
+    schema_dir = _schema_dir()
+    if not (schema_dir / "gschemas.compiled").is_file():
+        raise RuntimeError(f"Compiled schema missing at {schema_dir / 'gschemas.compiled'}")
+    return schema_dir
+
+
+def _open_settings():
+    schema_dir = _ensure_schema_dir()
+    if not _HAS_GIO:
+        return None
+    source = Gio.SettingsSchemaSource.new_from_directory(
+        str(schema_dir),
+        Gio.SettingsSchemaSource.get_default(),
+        False,
+    )
+    schema = source.lookup(SCHEMA_ID, True)
+    if schema is None:
+        raise RuntimeError(f"Schema {SCHEMA_ID} not found in {schema_dir}")
+    return Gio.Settings.new_full(schema, None, None)
+
+
+def _reject_key_if_invalid(key: str, *, allowed: frozenset[str], kind_label: str) -> int | None:
+    if key in DEPRECATED_KEYS:
+        print(
+            f"Deprecated Piano OSK setting key (no longer exposed): {key}",
+            file=sys.stderr,
+        )
+        return 2
+    if key not in allowed:
+        print(f"Unknown Piano OSK {kind_label} setting key: {key}", file=sys.stderr)
+        return 2
+    return None
+
+
+def _parse_floating_position_variant(raw_value: str):
+    if not _HAS_GIO:
+        return raw_value
+    try:
+        variant = GLib.Variant.parse(
+            GLib.VariantType.new("a{s(dd)}"),
+            raw_value,
+            None,
+            None,
+        )
+    except Exception as exc:
+        raise ValueError(f"Invalid a{{s(dd)}} GVariant for floating-position: {exc}") from exc
+    unpacked = variant.unpack()
+    if not isinstance(unpacked, dict):
+        raise ValueError("floating-position must unpack to a dictionary")
+    for orient, coords in unpacked.items():
+        if orient not in ALLOWED_FLOATING_ORIENTATIONS:
+            raise ValueError(
+                f"Unsupported floating-position orientation {orient!r} "
+                f"(expected one of {sorted(ALLOWED_FLOATING_ORIENTATIONS)})"
+            )
+        if (
+            not isinstance(coords, tuple)
+            or len(coords) != 2
+            or not all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in coords)
+        ):
+            raise ValueError(f"Invalid coordinates for floating-position[{orient!r}]: {coords!r}")
+    return variant
+
+
+def _validate_setting_value(key: str, value: str):
+    if key in BOOL_KEYS:
+        if value not in {"true", "false"}:
+            raise ValueError(f"Invalid boolean value for {key}: {value!r} (expected 'true' or 'false')")
+        return value == "true"
+    if key in INT_KEYS:
+        if not re.fullmatch(r"-?[0-9]+", value):
+            raise ValueError(f"Invalid integer value for {key}: {value!r}")
+        num = int(value)
+        lo, hi = INT_KEY_RANGES[key]
+        if num < lo or num > hi:
+            raise ValueError(f"Value {num} out of range for {key} (allowed: {lo}..{hi})")
+        return num
+    if key in VARIANT_KEYS:
+        return _parse_floating_position_variant(value)
+    raise ValueError(f"Unsupported key: {key}")
 
 
 def cmd_get(key: str) -> int:
-    if key not in SCHEMA_KEYS:
-        print(f"Unknown Piano OSK setting key: {key}", file=sys.stderr)
-        return 2
-    _ensure_schema_dir()
-    res = _run(["gsettings", "--schemadir", str(SCHEMA_DIR), "get", SCHEMA_ID, key])
+    err_code = _reject_key_if_invalid(key, allowed=SCHEMA_KEYS, kind_label="setting")
+    if err_code is not None:
+        return err_code
+    settings = _open_settings()
+    if settings is not None:
+        if key in BOOL_KEYS:
+            print("true" if settings.get_boolean(key) else "false")
+        elif key in INT_KEYS:
+            print(settings.get_int(key))
+        else:
+            print(settings.get_value(key).print_(False))
+        return 0
+    schema_dir = _ensure_schema_dir()
+    res = _run(["gsettings", "--schemadir", str(schema_dir), "get", SCHEMA_ID, key])
     if res.returncode != 0:
         print(res.stderr.strip(), file=sys.stderr)
         return res.returncode
-    print(res.stdout.strip().strip("'"))
+    out = res.stdout.strip()
+    if key in VARIANT_KEYS and out.startswith("@a{s(dd)} "):
+        out = out[len("@a{s(dd)} "):].strip()
+    print(out.strip("'"))
     return 0
 
 
 def cmd_check(key: str) -> int:
-    if key not in BOOL_KEYS:
-        print(f"Unknown Piano OSK boolean setting key: {key}", file=sys.stderr)
-        return 2
-    _ensure_schema_dir()
-    res = _run(["gsettings", "--schemadir", str(SCHEMA_DIR), "get", SCHEMA_ID, key])
+    err_code = _reject_key_if_invalid(key, allowed=BOOL_KEYS, kind_label="boolean")
+    if err_code is not None:
+        return err_code
+    settings = _open_settings()
+    if settings is not None:
+        return 0 if settings.get_boolean(key) else 1
+    schema_dir = _ensure_schema_dir()
+    res = _run(["gsettings", "--schemadir", str(schema_dir), "get", SCHEMA_ID, key])
     if res.returncode != 0:
         return 1
     return 0 if res.stdout.strip() == "true" else 1
 
 
 def cmd_set(key: str, value: str) -> int:
-    if key not in SCHEMA_KEYS:
-        print(f"Unknown Piano OSK setting key: {key}", file=sys.stderr)
+    err_code = _reject_key_if_invalid(key, allowed=SCHEMA_KEYS, kind_label="setting")
+    if err_code is not None:
+        return err_code
+    try:
+        parsed = _validate_setting_value(key, value)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
         return 2
-    _ensure_schema_dir()
-    res = _run(["gsettings", "--schemadir", str(SCHEMA_DIR), "set", SCHEMA_ID, key, value])
+    settings = _open_settings()
+    if settings is not None:
+        if key in BOOL_KEYS:
+            settings.set_boolean(key, bool(parsed))
+        elif key in INT_KEYS:
+            settings.set_int(key, int(parsed))
+        else:
+            settings.set_value(key, parsed)
+        Gio.Settings.sync()
+        return 0
+    schema_dir = _ensure_schema_dir()
+    res = _run(["gsettings", "--schemadir", str(schema_dir), "set", SCHEMA_ID, key, value])
     if res.returncode != 0:
         print(res.stderr.strip(), file=sys.stderr)
         return res.returncode
     return 0
 
 
+def cmd_reset(key: str) -> int:
+    err_code = _reject_key_if_invalid(key, allowed=SCHEMA_KEYS, kind_label="setting")
+    if err_code is not None:
+        return err_code
+    settings = _open_settings()
+    if settings is not None:
+        settings.reset(key)
+        Gio.Settings.sync()
+        return 0
+    schema_dir = _ensure_schema_dir()
+    res = _run(["gsettings", "--schemadir", str(schema_dir), "reset", SCHEMA_ID, key])
+    if res.returncode != 0:
+        print(res.stderr.strip(), file=sys.stderr)
+        return res.returncode
+    return 0
+
+
+def _require_gio_settings_for_preset():
+    settings = _open_settings()
+    if settings is None:
+        raise RuntimeError(
+            "PyGObject (gi.repository.Gio) is required for exact get_user_value preset migration/rollback."
+        )
+    schema = settings.props.settings_schema
+    for req in (PRESET_APPLIED_KEY, PRESET_BACKUP_KEY, *ANDROID90_PRESET_VALUES.keys()):
+        if not schema.has_key(req):
+            raise RuntimeError(f"Schema {SCHEMA_ID} is missing required key: {req}")
+    return settings
+
+
+def cmd_preset_apply() -> int:
+    """Apply the #90 Android preset once via explicit authorization, backing up exact user values / unset bits first.
+
+    Note: This preset is triggered ONLY by explicit `preset-apply` invocation and is never auto-applied
+    during extension `enable()` (so a rollback is never overwritten automatically).
+    """
+    settings = _require_gio_settings_for_preset()
+    if settings.get_boolean(PRESET_APPLIED_KEY):
+        print("#90 Android preset already applied; preserving current user settings.")
+        return 0
+
+    existing_raw_backup = settings.get_string(PRESET_BACKUP_KEY)
+    if existing_raw_backup:
+        # Preserve an already-persisted backup snapshot if a prior apply was interrupted before setting applied=true.
+        try:
+            parsed_existing = json.loads(existing_raw_backup)
+        except json.JSONDecodeError as exc:
+            print(f"Cannot apply #90 preset: existing {PRESET_BACKUP_KEY} is invalid JSON ({exc}).", file=sys.stderr)
+            return 1
+        if not isinstance(parsed_existing, dict) or any(k not in parsed_existing for k in ANDROID90_PRESET_VALUES):
+            print(f"Cannot apply #90 preset: existing {PRESET_BACKUP_KEY} is malformed.", file=sys.stderr)
+            return 1
+    else:
+        backup: dict[str, dict[str, object]] = {}
+        for key in ANDROID90_PRESET_VALUES:
+            user_val = settings.get_user_value(key)
+            backup[key] = {
+                "hadUserValue": user_val is not None,
+                "value": user_val.unpack() if user_val is not None else None,
+            }
+        # Step 1: Strictly persist backup snapshot (including exact values & unset bits) BEFORE mutating the 4 keys.
+        if not settings.set_string(PRESET_BACKUP_KEY, json.dumps(backup, sort_keys=True)):
+            print(
+                f"Failed to write #90 preset backup key {PRESET_BACKUP_KEY}; "
+                "aborting preset-apply without modifying user settings.",
+                file=sys.stderr,
+            )
+            return 1
+        Gio.Settings.sync()
+
+    # Step 2: Mutate the 4 preset setting keys.
+    for key, (kind, target) in ANDROID90_PRESET_VALUES.items():
+        if kind == "b":
+            ok = settings.set_boolean(key, bool(target))
+        elif kind == "i":
+            ok = settings.set_int(key, int(target))
+        else:
+            ok = False
+        if not ok:
+            Gio.Settings.sync()
+            print(
+                f"Failed to write #90 preset setting key {key}; "
+                f"aborting preset-apply without setting {PRESET_APPLIED_KEY}=true.",
+                file=sys.stderr,
+            )
+            return 1
+    # Step 3: Mark preset applied LAST.
+    if not settings.set_boolean(PRESET_APPLIED_KEY, True):
+        Gio.Settings.sync()
+        print(
+            f"Failed to write #90 preset marker key {PRESET_APPLIED_KEY}; preset-apply did not complete.",
+            file=sys.stderr,
+        )
+        return 1
+    Gio.Settings.sync()
+    print(
+        "Applied #90 Android preset once via explicit preset-apply "
+        "(number-row=false, height-portrait=25, height-landscape=39, space-step-px=10; "
+        "extension enable() never auto-applies this preset)."
+    )
+    return 0
+
+
+def cmd_preset_rollback() -> int:
+    """Restore pre-#90 user values or unset bits recorded in android90-preset-backup."""
+    settings = _require_gio_settings_for_preset()
+    applied = settings.get_boolean(PRESET_APPLIED_KEY)
+    raw_backup = settings.get_string(PRESET_BACKUP_KEY)
+    if not applied and not raw_backup:
+        print("#90 Android preset is not applied; nothing to roll back.")
+        return 0
+    if not raw_backup:
+        print(
+            f"Cannot roll back #90 preset: {PRESET_BACKUP_KEY} is empty.",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        backup = json.loads(raw_backup)
+    except json.JSONDecodeError as exc:
+        print(f"Cannot roll back #90 preset: invalid backup JSON ({exc}).", file=sys.stderr)
+        return 1
+    if not isinstance(backup, dict):
+        print("Cannot roll back #90 preset: backup payload must be a JSON object.", file=sys.stderr)
+        return 1
+
+    # Validate all entries before applying mutations.
+    validated: dict[str, tuple[bool, bool | int | None]] = {}
+    for key, (kind, _) in ANDROID90_PRESET_VALUES.items():
+        entry = backup.get(key)
+        if not isinstance(entry, dict) or not isinstance(entry.get("hadUserValue"), bool):
+            print(f"Cannot roll back #90 preset: malformed backup entry for {key}.", file=sys.stderr)
+            return 1
+        had = entry["hadUserValue"]
+        val = entry.get("value")
+        if had:
+            if kind == "b":
+                if not isinstance(val, bool):
+                    print(f"Malformed boolean backup for {key}: {val!r}", file=sys.stderr)
+                    return 1
+            elif kind == "i":
+                if isinstance(val, bool) or not isinstance(val, int):
+                    print(f"Malformed integer backup for {key}: {val!r}", file=sys.stderr)
+                    return 1
+                lo, hi = INT_KEY_RANGES[key]
+                if val < lo or val > hi:
+                    print(f"Out-of-range integer backup for {key}: {val} ({lo}..{hi})", file=sys.stderr)
+                    return 1
+        validated[key] = (had, val)
+
+    for key, (kind, _) in ANDROID90_PRESET_VALUES.items():
+        had, val = validated[key]
+        if had:
+            if kind == "b":
+                ok = settings.set_boolean(key, bool(val))
+            elif kind == "i":
+                ok = settings.set_int(key, int(val))
+            else:
+                ok = False
+            if not ok:
+                Gio.Settings.sync()
+                print(
+                    f"Failed to restore #90 preset setting key {key}; "
+                    "aborting preset-rollback and preserving backup.",
+                    file=sys.stderr,
+                )
+                return 1
+        else:
+            settings.reset(key)
+
+    Gio.Settings.sync()
+    settings.reset(PRESET_APPLIED_KEY)
+    settings.reset(PRESET_BACKUP_KEY)
+    Gio.Settings.sync()
+    print(
+        "Rolled back #90 Android preset to recorded user values / unset defaults "
+        "(extension enable() will not re-apply it automatically; run explicit preset-apply to apply again)."
+    )
+    return 0
+
+
+def cmd_preset_status() -> int:
+    settings = _require_gio_settings_for_preset()
+    raw_backup = settings.get_string(PRESET_BACKUP_KEY)
+    parsed_backup = None
+    if raw_backup:
+        try:
+            parsed_backup = json.loads(raw_backup)
+        except json.JSONDecodeError:
+            parsed_backup = None
+    keys_state: dict[str, dict[str, object]] = {}
+    for key, (kind, _) in ANDROID90_PRESET_VALUES.items():
+        user_val = settings.get_user_value(key)
+        cur = settings.get_boolean(key) if kind == "b" else settings.get_int(key)
+        keys_state[key] = {
+            "value": cur,
+            "has_user_value": user_val is not None,
+        }
+    payload = {
+        "applied": settings.get_boolean(PRESET_APPLIED_KEY),
+        "has_backup": bool(raw_backup),
+        "backup": parsed_backup,
+        "keys": keys_state,
+    }
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    return 0
+
+
 def cmd_status() -> int:
+    ext_dir = _ext_dir()
+    schema_dir = _schema_dir()
     enabled = []
     disabled = []
     try:
@@ -437,17 +1542,69 @@ def cmd_status() -> int:
         disabled = _gsettings_get_strv("disabled-extensions")
     except RuntimeError:
         pass
+
+    ext_infos = {u: _get_extension_info(u) for u in MANAGED_UUIDS}
+    piano_active = (ext_infos.get(PIANO_UUID) or {}).get("state") == STATE_ACTIVE
+    impanel_owned = _dbus_name_has_owner("org.kde.impanel")
+    impanel_introspect_ok = _dbus_impanel_introspect_ok()
+    fcitx_ui = _fcitx_current_ui()
+    focus_conf = _focus_addon_conf()
+    focus_lib = _focus_lib_path()
+    focus_libs = [str(focus_lib)] if focus_lib.is_file() else []
+    focus_bridge_installed = focus_conf.is_file() and bool(focus_libs)
+    focus_bridge_exported = _dbus_focus_bridge_introspect_ok()
+    bridge_manifest_present = _bridge_manifest_file().is_file()
+    bridge_pending_so_cleanup = False
+    if bridge_manifest_present:
+        try:
+            mf_data = _load_bridge_manifest()
+            bridge_pending_so_cleanup = bool(mf_data and mf_data.get("pending_so_cleanup"))
+        except Exception:
+            bridge_pending_so_cleanup = False
+
+    preset_info: dict[str, object] | None = None
+    if (schema_dir / "gschemas.compiled").is_file() and _HAS_GIO:
+        try:
+            settings = _require_gio_settings_for_preset()
+            preset_info = {
+                "applied": settings.get_boolean(PRESET_APPLIED_KEY),
+                "has_backup": bool(settings.get_string(PRESET_BACKUP_KEY)),
+            }
+        except Exception:
+            preset_info = None
+
+    impanel_ready = bool(impanel_owned) and impanel_introspect_ok and (fcitx_ui in {None, "kimpanel"})
     data = {
-        "installed": (EXT_DIR / "metadata.json").is_file(),
-        "schema_compiled": (SCHEMA_DIR / "gschemas.compiled").is_file(),
-        "extensions": {u: _get_extension_info(u) for u in MANAGED_UUIDS},
+        "installed": (ext_dir / "metadata.json").is_file(),
+        "schema_compiled": (schema_dir / "gschemas.compiled").is_file(),
+        "extensions": ext_infos,
         "gsettings": {
             "enabled": [u for u in MANAGED_UUIDS if u in enabled],
             "disabled": [u for u in MANAGED_UUIDS if u in disabled],
         },
-        "impanel_owned": _dbus_name_has_owner("org.kde.impanel"),
-        "impanel_introspect_ok": _dbus_impanel_introspect_ok(),
-        "fcitx_current_ui": _fcitx_current_ui(),
+        "impanel_owned": impanel_owned,
+        "impanel_introspect_ok": impanel_introspect_ok,
+        "fcitx_current_ui": fcitx_ui,
+        "focus_bridge": {
+            "addon_conf": str(focus_conf),
+            "addon_conf_present": focus_conf.is_file(),
+            "libraries": focus_libs,
+            "installed": focus_bridge_installed,
+            "dbus_exported": focus_bridge_exported,
+            "manifest": str(_bridge_manifest_file()),
+            "manifest_present": bridge_manifest_present,
+            "pending_so_cleanup": bridge_pending_so_cleanup,
+        },
+        "preset_android90": preset_info,
+        "readiness": {
+            "level": "readiness-only",
+            "extension_active": piano_active,
+            "impanel_ready": impanel_ready,
+            "focus_bridge_installed": focus_bridge_installed,
+            "focus_bridge_exported": focus_bridge_exported,
+            "ready": piano_active and impanel_ready,
+            "scope_note": READINESS_SCOPE_NOTE,
+        },
     }
     print(json.dumps(data, indent=2))
     return 0
@@ -460,11 +1617,18 @@ def main(argv: list[str]) -> int:
             "  piano-osk-ctl active\n"
             "  piano-osk-ctl status\n"
             "  piano-osk-ctl install [source-dir]\n"
+            "  piano-osk-ctl install-bridge [source-dir] [--dry-run]\n"
+            "  piano-osk-ctl rollback-bridge [--dry-run]\n"
+            "  piano-osk-ctl install-ime [--dry-run|--apply|--rollback] [--only TARGETS]\n"
             "  piano-osk-ctl enable [--stage-for-relogin]\n"
             "  piano-osk-ctl rollback\n"
             "  piano-osk-ctl get <key>\n"
             "  piano-osk-ctl check <boolean-key>\n"
-            "  piano-osk-ctl set <key> <value>\n",
+            "  piano-osk-ctl set <key> <value>\n"
+            "  piano-osk-ctl reset <key>\n"
+            "  piano-osk-ctl preset-apply      (explicit opt-in only; never auto-applied on extension enable())\n"
+            "  piano-osk-ctl preset-rollback   (restores pre-preset values/unset bits; not overwritten on enable())\n"
+            "  piano-osk-ctl preset-status\n",
             file=sys.stderr,
         )
         return 2
@@ -477,6 +1641,18 @@ def main(argv: list[str]) -> int:
             return cmd_status()
         if cmd == "install" and len(argv) in {1, 2}:
             return cmd_install(argv[1] if len(argv) == 2 else None)
+        if cmd == "install-bridge":
+            dry = "--dry-run" in argv[1:]
+            pos = [a for a in argv[1:] if a != "--dry-run"]
+            if len(pos) > 1 or any(a.startswith("-") for a in pos):
+                return 2
+            return cmd_install_bridge(pos[0] if pos else None, dry_run=dry)
+        if cmd == "rollback-bridge":
+            if argv[1:] not in ([], ["--dry-run"]):
+                return 2
+            return cmd_rollback_bridge(dry_run=("--dry-run" in argv[1:]))
+        if cmd == "install-ime":
+            return cmd_install_ime(argv[1:])
         if cmd == "enable" and len(argv) in {1, 2}:
             if len(argv) == 2 and argv[1] != "--stage-for-relogin":
                 return 2
@@ -489,6 +1665,14 @@ def main(argv: list[str]) -> int:
             return cmd_check(argv[1])
         if cmd == "set" and len(argv) == 3:
             return cmd_set(argv[1], argv[2])
+        if cmd == "reset" and len(argv) == 2:
+            return cmd_reset(argv[1])
+        if cmd in {"preset-apply", "preset-migrate"} and len(argv) == 1:
+            return cmd_preset_apply()
+        if cmd == "preset-rollback" and len(argv) == 1:
+            return cmd_preset_rollback()
+        if cmd == "preset-status" and len(argv) == 1:
+            return cmd_preset_status()
     except RuntimeError as exc:
         print(str(exc), file=sys.stderr)
         return 1

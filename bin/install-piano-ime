@@ -1,0 +1,1115 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Narrow, idempotent, reversible installer for Piano OSK Phase 1 (U2) application entries.
+# Managed targets:
+#   - chrome   : ~/.local/bin/{piano-wayland-ime,google-chrome}, ~/.local/share/applications/google-chrome.desktop
+#   - kodex    : ~/.local/bin/{piano-wayland-ime,google-chrome}, ~/.local/share/applications/chrome-epibkhlfabllkckhjfoemmefbbooghfk-Default.desktop
+#   - feishu   : ~/.local/bin/{piano-wayland-ime,feishu-wayland}, ~/.local/share/applications/bytedance-feishu.desktop
+#   - telegram : opt-in user Flatpak override for org.telegram.desktop (QT_QPA_PLATFORM, QT_IM_MODULE, QT_IM_MODULES)
+#
+# Explicitly out of scope: com.qq.QQ (never touched, never creates qq-flags.conf),
+# global GTK_IM_MODULE / XMODIFIERS, Rime/Fcitx5 configs, running processes or services.
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+MODE="dry-run"
+ONLY_RAW=""
+
+usage() {
+  cat <<'EOF'
+Usage: install-piano-ime [--dry-run | --apply | --rollback] [--only TARGETS]
+
+Modes:
+  --dry-run   Preview planned changes without writing files (default)
+  --apply     Apply managed wrappers, desktop entries, and opt-in overrides
+  --rollback  Revert only changes recorded by this installer
+
+Targets (--only comma-separated, repeatable):
+  chrome      Wrapper + user google-chrome.desktop
+  kodex       Wrapper + user Kodex PWA desktop entry
+  feishu      Wrapper + user bytedance-feishu.desktop
+  telegram    Opt-in user Flatpak override for org.telegram.desktop
+
+Default targets when --only is omitted:
+  --dry-run / --apply : chrome,kodex,feishu  (telegram is opt-in only)
+  --rollback          : chrome,kodex,feishu,telegram (reverts recorded targets)
+EOF
+}
+
+append_only() {
+  if [[ -n "$ONLY_RAW" ]]; then
+    ONLY_RAW="$ONLY_RAW,$1"
+  else
+    ONLY_RAW="$1"
+  fi
+}
+
+while (($# > 0)); do
+  case "$1" in
+    --dry-run)
+      MODE="dry-run"
+      ;;
+    --apply)
+      MODE="apply"
+      ;;
+    --rollback)
+      MODE="rollback"
+      ;;
+    --only)
+      shift
+      if (($# == 0)); then
+        echo "install-piano-ime: --only requires an argument" >&2
+        exit 2
+      fi
+      append_only "$1"
+      ;;
+    --only=*)
+      append_only "${1#*=}"
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "install-piano-ime: unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "install-piano-ime: python3 is required" >&2
+  exit 1
+fi
+
+exec python3 - "$SCRIPT_DIR" "$MODE" "$ONLY_RAW" <<'PY'
+import hashlib
+import json
+import os
+import secrets
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SCRIPT_DIR = Path(sys.argv[1]).resolve()
+MODE = sys.argv[2]
+ONLY_RAW = sys.argv[3]
+
+VALID_TARGETS = ("chrome", "kodex", "feishu", "telegram")
+DEFAULT_APPLY_TARGETS = ("chrome", "kodex", "feishu")
+KODEX_APP_ID = "epibkhlfabllkckhjfoemmefbbooghfk"
+KODEX_DESKTOP_NAME = f"chrome-{KODEX_APP_ID}-Default.desktop"
+TELEGRAM_APP_ID = "org.telegram.desktop"
+TELEGRAM_ENV_KEYS = ("QT_QPA_PLATFORM", "QT_IM_MODULE", "QT_IM_MODULES")
+TELEGRAM_TARGET_STATE = {
+    "QT_QPA_PLATFORM": {"present": True, "value": "wayland", "unset": False},
+    "QT_IM_MODULE": {"present": False, "value": "", "unset": True},
+    "QT_IM_MODULES": {"present": True, "value": "wayland;ibus", "unset": False},
+}
+
+HOME = Path(os.environ.get("HOME") or Path.home())
+XDG_DATA_HOME = Path(os.environ.get("XDG_DATA_HOME") or (HOME / ".local/share"))
+XDG_STATE_HOME = Path(os.environ.get("XDG_STATE_HOME") or (HOME / ".local/state"))
+LOCAL_BIN_DIR = Path(os.environ.get("PIANO_IME_LOCAL_BIN_DIR") or (HOME / ".local/bin"))
+USER_APPS_DIR = Path(os.environ.get("PIANO_IME_USER_APPS_DIR") or (XDG_DATA_HOME / "applications"))
+SYS_APPS_DIR = Path(os.environ.get("PIANO_IME_SYS_APPS_DIR") or "/usr/share/applications")
+STATE_DIR = Path(os.environ.get("PIANO_IME_STATE_DIR") or (XDG_STATE_HOME / "piano-ime"))
+STATE_FILE = STATE_DIR / "state.json"
+FLATPAK_BIN = os.environ.get("PIANO_IME_FLATPAK_BIN") or "flatpak"
+
+
+def parse_targets():
+    if not ONLY_RAW:
+        return list(VALID_TARGETS if MODE == "rollback" else DEFAULT_APPLY_TARGETS)
+    seen = []
+    for part in ONLY_RAW.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        if item not in VALID_TARGETS:
+            print(f"install-piano-ime: unknown target '{item}' (valid: {', '.join(VALID_TARGETS)})", file=sys.stderr)
+            sys.exit(2)
+        if item not in seen:
+            seen.append(item)
+    if not seen:
+        print("install-piano-ime: --only produced an empty target list", file=sys.stderr)
+        sys.exit(2)
+    return seen
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def ensure_private_dir(path: Path):
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+
+
+def atomic_write_bytes(path: Path, data: bytes, mode: int | None = None):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if mode is None:
+        if path.exists() and not path.is_symlink():
+            mode = stat.S_IMODE(path.stat().st_mode)
+        else:
+            mode = 0o644
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_symlink(target: str, path: Path):
+    """Atomically create or replace a symlink at path using a same-directory temporary symlink + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    for _ in range(64):
+        cand = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        try:
+            os.symlink(target, cand)
+            tmp_path = cand
+            break
+        except FileExistsError:
+            continue
+    if tmp_path is None:
+        raise FileExistsError(f"Could not allocate temporary symlink path in {path.parent}")
+    try:
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def load_state() -> dict:
+    if not STATE_FILE.exists():
+        return {"version": 1, "targets": {}, "wrappers": {}}
+    raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    raw.setdefault("version", 1)
+    raw.setdefault("targets", {})
+    raw.setdefault("wrappers", {})
+    return raw
+
+
+def save_state(state: dict):
+    ensure_private_dir(STATE_DIR)
+    if not state["targets"] and not state["wrappers"]:
+        if STATE_FILE.exists():
+            STATE_FILE.unlink()
+        return
+    payload = (json.dumps(state, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+    atomic_write_bytes(STATE_FILE, payload, mode=0o600)
+
+
+def snapshot_file(path: Path, backup_name: str) -> dict:
+    if not path.exists() and not path.is_symlink():
+        return {"existed": False, "backup_file": None, "mode": None, "is_symlink": False, "symlink_target": None}
+    if path.is_symlink():
+        return {
+            "existed": True,
+            "backup_file": None,
+            "mode": None,
+            "is_symlink": True,
+            "symlink_target": os.readlink(path),
+        }
+    ensure_private_dir(STATE_DIR / "backups")
+    backup_rel = f"backups/{backup_name}"
+    backup_path = STATE_DIR / backup_rel
+    data = path.read_bytes()
+    atomic_write_bytes(backup_path, data, mode=0o600)
+    return {
+        "existed": True,
+        "backup_file": backup_rel,
+        "mode": stat.S_IMODE(path.stat().st_mode),
+        "is_symlink": False,
+        "symlink_target": None,
+        "orig_sha256": sha256_bytes(data),
+    }
+
+
+def remove_backup(backup_rel: str | None):
+    if not backup_rel:
+        return
+    p = STATE_DIR / backup_rel
+    if p.exists():
+        p.unlink()
+
+
+def format_action(action: str, detail: str):
+    prefix = "[dry-run] " if MODE == "dry-run" else ""
+    print(f"{prefix}{action}: {detail}")
+
+
+def _matches_original_state(path: Path, rec: dict) -> bool:
+    if not rec.get("existed", False):
+        return not path.exists() and not path.is_symlink()
+    if rec.get("is_symlink"):
+        return path.is_symlink() and os.readlink(path) == rec.get("symlink_target")
+    if not path.exists() or path.is_symlink():
+        return False
+    orig_hash = rec.get("orig_sha256")
+    if not orig_hash:
+        return False
+    return sha256_bytes(path.read_bytes()) == orig_hash
+
+
+def check_manual_edit(path: Path, rec: dict | None) -> bool:
+    if not rec:
+        return False
+    if rec.get("status") == "pending":
+        if _matches_original_state(path, rec):
+            return False
+        if path.exists() and not path.is_symlink():
+            cur_hash = sha256_bytes(path.read_bytes())
+            for expected in (rec.get("pending_sha256"), rec.get("applied_sha256")):
+                if expected and cur_hash == expected:
+                    return False
+        return True
+    expected_hash = rec.get("applied_sha256")
+    if not expected_hash:
+        return False
+    if not path.exists() or path.is_symlink():
+        return True
+    return sha256_bytes(path.read_bytes()) != expected_hash
+
+
+def install_managed_file(
+    src: Path,
+    dst: Path,
+    file_mode: int,
+    state: dict,
+    key: str,
+    backup_name: str,
+    owner_target: str | None = None,
+) -> tuple[bool, bool]:
+    """Install src bytes to dst atomically with idempotency and manual-edit guard.
+    Returns (changed, skipped_due_to_conflict)."""
+    desired = src.read_bytes()
+    desired_hash = sha256_bytes(desired)
+    rec_map = state["wrappers"]
+    existing_rec = rec_map.get(key)
+
+    if dst.exists() and not dst.is_symlink():
+        current = dst.read_bytes()
+        current_hash = sha256_bytes(current)
+        current_mode = stat.S_IMODE(dst.stat().st_mode)
+        if current_hash == desired_hash and current_mode == file_mode:
+            if MODE == "apply":
+                if existing_rec is None:
+                    snap = snapshot_file(dst, backup_name)
+                    snap["applied_sha256"] = desired_hash
+                    snap["applied_mode"] = file_mode
+                    snap["path"] = str(dst)
+                    snap["owners"] = [owner_target] if owner_target else []
+                    snap["status"] = "applied"
+                    rec_map[key] = snap
+                    save_state(state)
+                else:
+                    dirty = False
+                    if existing_rec.get("status") == "pending" and existing_rec.get("pending_sha256") == desired_hash:
+                        existing_rec["applied_sha256"] = desired_hash
+                        existing_rec["applied_mode"] = file_mode
+                        existing_rec["status"] = "applied"
+                        existing_rec.pop("pending_sha256", None)
+                        existing_rec.pop("pending_mode", None)
+                        dirty = True
+                    if owner_target and owner_target not in existing_rec.get("owners", []):
+                        existing_rec.setdefault("owners", []).append(owner_target)
+                        dirty = True
+                    if dirty:
+                        save_state(state)
+            format_action("UNCHANGED", str(dst))
+            return False, False
+
+    if existing_rec is not None and check_manual_edit(dst, existing_rec):
+        format_action("SKIP-MODIFIED", f"{dst} differs from last managed version; refusing to overwrite manual edits")
+        return False, True
+
+    if MODE == "dry-run":
+        action = "UPDATE" if (dst.exists() or dst.is_symlink()) else "CREATE"
+        format_action(action, f"{dst} <- {src}")
+        return True, False
+
+    if existing_rec is None:
+        rec = snapshot_file(dst, backup_name)
+        rec["owners"] = [owner_target] if owner_target else []
+    else:
+        rec = existing_rec
+        if owner_target and owner_target not in rec.get("owners", []):
+            rec.setdefault("owners", []).append(owner_target)
+
+    # Persist recovery credentials (backup + pending manifest state) BEFORE mutating dst.
+    rec["path"] = str(dst)
+    rec["status"] = "pending"
+    rec["pending_sha256"] = desired_hash
+    rec["pending_mode"] = file_mode
+    rec_map[key] = rec
+    save_state(state)
+
+    # Atomically replace dst (including any pre-existing symlink) via same-dir temp file + os.replace without unlinking first.
+    atomic_write_bytes(dst, desired, mode=file_mode)
+    rec["path"] = str(dst)
+    rec["applied_sha256"] = desired_hash
+    rec["applied_mode"] = file_mode
+    rec["status"] = "applied"
+    rec.pop("pending_sha256", None)
+    rec.pop("pending_mode", None)
+    rec_map[key] = rec
+    save_state(state)
+    format_action("APPLIED", str(dst))
+    return True, False
+
+
+def rollback_managed_file(path: Path, rec: dict) -> tuple[bool, bool, str | None]:
+    """Rollback a file recorded in state. Returns (changed, skipped_conflict, backup_rel_to_cleanup)."""
+    if check_manual_edit(path, rec):
+        format_action("SKIP-MODIFIED", f"{path} was modified after install; refusing to overwrite during rollback")
+        return False, True, None
+
+    if not rec.get("existed", False):
+        if path.exists() or path.is_symlink():
+            path.unlink()
+            format_action("REMOVED", str(path))
+            return True, False, None
+        format_action("UNCHANGED", f"{path} already absent")
+        return False, False, None
+
+    if rec.get("is_symlink"):
+        target = rec["symlink_target"]
+        atomic_symlink(target, path)
+        format_action("RESTORED-SYMLINK", f"{path} -> {target}")
+        return True, False, None
+
+    backup_rel = rec.get("backup_file")
+    backup_path = STATE_DIR / backup_rel if backup_rel else None
+    if not backup_path or not backup_path.exists():
+        format_action("ERROR", f"backup missing for {path}: {backup_rel}")
+        return False, True, None
+    orig_bytes = backup_path.read_bytes()
+    atomic_write_bytes(path, orig_bytes, mode=rec.get("mode", 0o644))
+    format_action("RESTORED", str(path))
+    return True, False, backup_rel
+
+
+def parse_desktop_sections(text: str) -> list[tuple[str | None, list[str]]]:
+    """Split desktop file into (section_name, lines) preserving exact formatting and comments."""
+    sections: list[tuple[str | None, list[str]]] = []
+    current_name: str | None = None
+    current_lines: list[str] = []
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if current_name is not None or current_lines:
+                sections.append((current_name, current_lines))
+            current_name = stripped[1:-1]
+            current_lines = [line]
+        else:
+            current_lines.append(line)
+    if current_name is not None or current_lines:
+        sections.append((current_name, current_lines))
+    return sections
+
+
+def get_desktop_key(sections: list[tuple[str | None, list[str]]], section_name: str, key: str) -> str | None:
+    prefix = key + "="
+    for name, lines in sections:
+        if name == section_name:
+            for line in lines[1:]:
+                if line.startswith(prefix):
+                    return line[len(prefix):].rstrip("\r\n")
+    return None
+
+
+def update_desktop_execs(text: str, updates: dict[str, str]) -> tuple[str, dict[str, str], list[str]]:
+    """Replace Exec= lines in specified sections, preserving all other lines verbatim.
+    Returns (new_text, previous_execs, missing_sections)."""
+    sections = parse_desktop_sections(text)
+    found_sections = set()
+    prev_execs: dict[str, str] = {}
+    new_sections: list[str] = []
+
+    for name, lines in sections:
+        if name in updates:
+            found_sections.add(name)
+            replaced = False
+            out_lines = [lines[0]]
+            for line in lines[1:]:
+                if not replaced and line.startswith("Exec="):
+                    eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+                    prev_execs[name] = line[5:].rstrip("\r\n")
+                    out_lines.append(f"Exec={updates[name]}{eol}")
+                    replaced = True
+                else:
+                    out_lines.append(line)
+            if not replaced:
+                out_lines.append(f"Exec={updates[name]}\n")
+            new_sections.extend(out_lines)
+        else:
+            new_sections.extend(lines)
+
+    missing = [sec for sec in updates if sec not in found_sections]
+    return "".join(new_sections), prev_execs, missing
+
+
+def apply_desktop_update(
+    target_name: str,
+    user_desktop: Path,
+    new_bytes: bytes,
+    prev_execs: dict[str, str],
+    state: dict,
+    backup_name: str,
+    refresh_baseline: bool = False,
+) -> tuple[bool, bool]:
+    new_hash = sha256_bytes(new_bytes)
+    rec = state["targets"].get(target_name)
+
+    if user_desktop.exists() and not user_desktop.is_symlink():
+        cur_bytes = user_desktop.read_bytes()
+        if sha256_bytes(cur_bytes) == new_hash:
+            if MODE == "apply":
+                if rec is None:
+                    snap = snapshot_file(user_desktop, backup_name)
+                    snap["path"] = str(user_desktop)
+                    snap["applied_sha256"] = new_hash
+                    snap["previous_execs"] = prev_execs
+                    snap["status"] = "applied"
+                    state["targets"][target_name] = snap
+                    save_state(state)
+                elif rec.get("status") == "pending" and rec.get("pending_sha256") == new_hash:
+                    rec["applied_sha256"] = new_hash
+                    rec["status"] = "applied"
+                    rec.pop("pending_sha256", None)
+                    state["targets"][target_name] = rec
+                    save_state(state)
+            format_action("UNCHANGED", str(user_desktop))
+            return False, False
+
+    if not refresh_baseline and rec is not None and check_manual_edit(user_desktop, rec):
+        format_action("SKIP-MODIFIED", f"{user_desktop} was modified after install; refusing to overwrite manual edits")
+        return False, True
+
+    if MODE == "dry-run":
+        action = "UPDATE" if (user_desktop.exists() or user_desktop.is_symlink()) else "CREATE"
+        format_action(action, str(user_desktop))
+        return True, False
+
+    old_backup_rel = rec.get("backup_file") if rec else None
+    if rec is None or refresh_baseline:
+        rec = snapshot_file(user_desktop, backup_name)
+        rec["previous_execs"] = prev_execs
+        if refresh_baseline:
+            rec["applied_sha256"] = None
+
+    # Persist recovery credentials (backup + pending manifest state) BEFORE mutating user_desktop.
+    rec["path"] = str(user_desktop)
+    rec["status"] = "pending"
+    rec["pending_sha256"] = new_hash
+    state["targets"][target_name] = rec
+    save_state(state)
+    if refresh_baseline and old_backup_rel and old_backup_rel != rec.get("backup_file"):
+        remove_backup(old_backup_rel)
+
+    orig_mode = rec.get("mode") if rec.get("existed") and rec.get("mode") is not None else 0o644
+    # Atomically replace user_desktop (including any pre-existing symlink) via same-dir temp file + os.replace without unlinking first.
+    atomic_write_bytes(user_desktop, new_bytes, mode=orig_mode)
+    rec["path"] = str(user_desktop)
+    rec["applied_sha256"] = new_hash
+    rec["status"] = "applied"
+    rec.pop("pending_sha256", None)
+    state["targets"][target_name] = rec
+    save_state(state)
+    format_action("APPLIED", str(user_desktop))
+    return True, False
+
+
+def handle_chrome(state: dict) -> int:
+    errors = 0
+    user_desktop = USER_APPS_DIR / "google-chrome.desktop"
+    sys_desktop = SYS_APPS_DIR / "google-chrome.desktop"
+    src_desktop = user_desktop if user_desktop.exists() else sys_desktop
+    if not src_desktop.exists():
+        format_action("SKIP-MISSING", f"neither {user_desktop} nor {sys_desktop} exists")
+        return errors
+
+    existing_rec = state["targets"].get("chrome")
+    if existing_rec is not None and check_manual_edit(user_desktop, existing_rec):
+        format_action("SKIP-MODIFIED", f"{user_desktop} was modified after install; refusing to overwrite manual edits")
+        return errors + 1
+
+    wrapper_cmd = str(LOCAL_BIN_DIR / "google-chrome")
+    updates = {
+        "Desktop Entry": f"{wrapper_cmd} %U",
+        "Desktop Action new-window": wrapper_cmd,
+        "Desktop Action new-private-window": f"{wrapper_cmd} --incognito",
+    }
+    text = src_desktop.read_text(encoding="utf-8")
+    new_text, prev_execs, missing = update_desktop_execs(text, updates)
+    if missing:
+        format_action("SKIP-MISMATCH", f"{src_desktop} missing expected desktop sections: {', '.join(missing)}")
+        return errors + 1
+
+    _, conflict1 = install_managed_file(
+        SCRIPT_DIR / "piano-wayland-ime",
+        LOCAL_BIN_DIR / "piano-wayland-ime",
+        0o644,
+        state,
+        "piano-wayland-ime",
+        "wrapper-piano-wayland-ime",
+        owner_target="chrome",
+    )
+    _, conflict2 = install_managed_file(
+        SCRIPT_DIR / "google-chrome",
+        LOCAL_BIN_DIR / "google-chrome",
+        0o755,
+        state,
+        "google-chrome",
+        "wrapper-google-chrome",
+        owner_target="chrome",
+    )
+    if conflict1 or conflict2:
+        return errors + 1
+
+    _, conflict_d = apply_desktop_update(
+        "chrome",
+        user_desktop,
+        new_text.encode("utf-8"),
+        prev_execs,
+        state,
+        "desktop-google-chrome.desktop",
+    )
+    if conflict_d:
+        errors += 1
+    return errors
+
+
+def handle_kodex(state: dict) -> int:
+    errors = 0
+    user_desktop = USER_APPS_DIR / KODEX_DESKTOP_NAME
+    if not user_desktop.exists():
+        format_action("SKIP-MISSING", f"{user_desktop} not found")
+        return errors
+
+    text = user_desktop.read_text(encoding="utf-8")
+    sections = parse_desktop_sections(text)
+    exec_val = get_desktop_key(sections, "Desktop Entry", "Exec")
+    wm_class = get_desktop_key(sections, "Desktop Entry", "StartupWMClass")
+    if exec_val is None:
+        format_action("SKIP-MISMATCH", f"{user_desktop} has no Exec= in [Desktop Entry]")
+        return errors + 1
+
+    try:
+        tokens = shlex.split(exec_val)
+    except ValueError as exc:
+        format_action("SKIP-MISMATCH", f"{user_desktop} Exec= parse failed: {exc}")
+        return errors + 1
+
+    if not tokens:
+        format_action("SKIP-MISMATCH", f"{user_desktop} Exec= is empty")
+        return errors + 1
+
+    expected_app_flag = f"--app-id={KODEX_APP_ID}"
+    if expected_app_flag not in tokens[1:]:
+        format_action("SKIP-MISMATCH", f"{user_desktop} Exec= missing {expected_app_flag}; refusing to overwrite")
+        return errors + 1
+    if wm_class is not None and wm_class != f"chrome-{KODEX_APP_ID}-Default":
+        format_action("SKIP-MISMATCH", f"{user_desktop} StartupWMClass={wm_class!r} mismatch; refusing to overwrite")
+        return errors + 1
+
+    wrapper_cmd = str(LOCAL_BIN_DIR / "google-chrome")
+    prog = tokens[0]
+    allowed_orig_progs = ("/opt/google/chrome/google-chrome", wrapper_cmd)
+    if prog not in allowed_orig_progs:
+        format_action(
+            "SKIP-MISMATCH",
+            f"{user_desktop} Exec program {prog!r} is neither /opt/google/chrome/google-chrome nor {wrapper_cmd}; refusing to overwrite",
+        )
+        return errors + 1
+
+    # Only replace the first program token, keeping all subsequent tokens verbatim.
+    if prog == wrapper_cmd:
+        new_exec = exec_val
+    else:
+        # Preserve exact argument text after the first token.
+        idx = exec_val.find(prog)
+        new_exec = exec_val[:idx] + wrapper_cmd + exec_val[idx + len(prog):]
+
+    new_text, prev_execs, missing = update_desktop_execs(text, {"Desktop Entry": new_exec})
+    if missing:
+        format_action("SKIP-MISMATCH", f"{user_desktop} missing [Desktop Entry]")
+        return errors + 1
+
+    # Allow clean re-application if Chrome regenerated the PWA desktop back to /opt/google/chrome/google-chrome.
+    # Refresh the recovery baseline from the regenerated PWA entry so rollback never reverts to a stale backup.
+    refresh_baseline = False
+    rec = state["targets"].get("kodex")
+    if rec is not None and check_manual_edit(user_desktop, rec):
+        if prog == "/opt/google/chrome/google-chrome":
+            refresh_baseline = True
+        else:
+            format_action("SKIP-MODIFIED", f"{user_desktop} was modified after install; refusing to overwrite manual edits")
+            return errors + 1
+
+    _, conflict1 = install_managed_file(
+        SCRIPT_DIR / "piano-wayland-ime",
+        LOCAL_BIN_DIR / "piano-wayland-ime",
+        0o644,
+        state,
+        "piano-wayland-ime",
+        "wrapper-piano-wayland-ime",
+        owner_target="kodex",
+    )
+    _, conflict2 = install_managed_file(
+        SCRIPT_DIR / "google-chrome",
+        LOCAL_BIN_DIR / "google-chrome",
+        0o755,
+        state,
+        "google-chrome",
+        "wrapper-google-chrome",
+        owner_target="kodex",
+    )
+    if conflict1 or conflict2:
+        return errors + 1
+
+    if MODE == "dry-run" and refresh_baseline:
+        format_action("UPDATE", f"{user_desktop} (regenerated PWA entry)")
+        return errors
+
+    _, conflict_d = apply_desktop_update(
+        "kodex",
+        user_desktop,
+        new_text.encode("utf-8"),
+        prev_execs,
+        state,
+        "desktop-kodex.desktop",
+        refresh_baseline=refresh_baseline,
+    )
+    if conflict_d:
+        errors += 1
+    return errors
+
+
+def handle_feishu(state: dict) -> int:
+    errors = 0
+    user_desktop = USER_APPS_DIR / "bytedance-feishu.desktop"
+    sys_desktop = SYS_APPS_DIR / "bytedance-feishu.desktop"
+    src_desktop = user_desktop if user_desktop.exists() else sys_desktop
+    if not src_desktop.exists():
+        format_action("SKIP-MISSING", f"neither {user_desktop} nor {sys_desktop} exists")
+        return errors
+
+    existing_rec = state["targets"].get("feishu")
+    if existing_rec is not None and check_manual_edit(user_desktop, existing_rec):
+        format_action("SKIP-MODIFIED", f"{user_desktop} was modified after install; refusing to overwrite manual edits")
+        return errors + 1
+
+    wrapper_cmd = str(LOCAL_BIN_DIR / "feishu-wayland")
+    text = src_desktop.read_text(encoding="utf-8")
+    new_text, prev_execs, missing = update_desktop_execs(text, {"Desktop Entry": f"{wrapper_cmd} %U"})
+    if missing:
+        format_action("SKIP-MISMATCH", f"{src_desktop} missing [Desktop Entry]")
+        return errors + 1
+
+    _, conflict1 = install_managed_file(
+        SCRIPT_DIR / "piano-wayland-ime",
+        LOCAL_BIN_DIR / "piano-wayland-ime",
+        0o644,
+        state,
+        "piano-wayland-ime",
+        "wrapper-piano-wayland-ime",
+        owner_target="feishu",
+    )
+    _, conflict2 = install_managed_file(
+        SCRIPT_DIR / "feishu-wayland",
+        LOCAL_BIN_DIR / "feishu-wayland",
+        0o755,
+        state,
+        "feishu-wayland",
+        "wrapper-feishu-wayland",
+        owner_target="feishu",
+    )
+    if conflict1 or conflict2:
+        return errors + 1
+
+    _, conflict_d = apply_desktop_update(
+        "feishu",
+        user_desktop,
+        new_text.encode("utf-8"),
+        prev_execs,
+        state,
+        "desktop-bytedance-feishu.desktop",
+    )
+    if conflict_d:
+        errors += 1
+    return errors
+
+
+def get_flatpak_override_file(app_id: str) -> Path:
+    if os.environ.get("FLATPAK_USER_DIR"):
+        return Path(os.environ["FLATPAK_USER_DIR"]) / "overrides" / app_id
+    return XDG_DATA_HOME / "flatpak/overrides" / app_id
+
+
+def parse_flatpak_override(text: str) -> tuple[list[tuple[str | None, list[str]]], dict[str, str], list[str]]:
+    """Parse a Flatpak keyfile into ordered sections, [Environment] map, and [Context] unset-environment list."""
+    sections = parse_desktop_sections(text)
+    env_map: dict[str, str] = {}
+    unset_list: list[str] = []
+    for name, lines in sections:
+        if name == "Environment":
+            for line in lines[1:]:
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                env_map[k] = v.rstrip("\r\n")
+        elif name == "Context":
+            for line in lines[1:]:
+                if line.startswith("unset-environment="):
+                    raw_val = line.split("=", 1)[1].strip()
+                    unset_list = [item for item in raw_val.split(";") if item]
+    return sections, env_map, unset_list
+
+
+def read_telegram_tri_state(override_path: Path) -> tuple[bool, dict]:
+    if not override_path.exists():
+        return False, {k: {"present": False, "value": "", "unset": False} for k in TELEGRAM_ENV_KEYS}
+    text = override_path.read_text(encoding="utf-8")
+    _, env_map, unset_list = parse_flatpak_override(text)
+    unset_set = set(unset_list)
+    res = {}
+    for k in TELEGRAM_ENV_KEYS:
+        if k in unset_set:
+            res[k] = {"present": False, "value": "", "unset": True}
+        elif k in env_map:
+            res[k] = {"present": True, "value": env_map[k], "unset": False}
+        else:
+            res[k] = {"present": False, "value": "", "unset": False}
+    return True, res
+
+
+def write_flatpak_override_tri_state(override_path: Path, desired_tri: dict, remove_if_empty: bool):
+    """Precisely update only TELEGRAM_ENV_KEYS in the user Flatpak override keyfile, preserving all other entries."""
+    text = override_path.read_text(encoding="utf-8") if override_path.exists() else ""
+    sections = parse_desktop_sections(text)
+    key_set = set(TELEGRAM_ENV_KEYS)
+
+    existing_unset: list[str] = []
+    for name, lines in sections:
+        if name == "Context":
+            for line in lines[1:]:
+                if line.startswith("unset-environment="):
+                    raw_val = line.split("=", 1)[1].strip()
+                    existing_unset = [x for x in raw_val.split(";") if x]
+
+    new_unset = [x for x in existing_unset if x not in key_set]
+    for k in TELEGRAM_ENV_KEYS:
+        if desired_tri[k]["unset"]:
+            new_unset.append(k)
+
+    env_entries_to_add = {}
+    for k in TELEGRAM_ENV_KEYS:
+        st = desired_tri[k]
+        if st["unset"]:
+            # Match flatpak override --unset-env convention (empty [Environment] entry + Context unset-environment)
+            env_entries_to_add[k] = ""
+        elif st["present"]:
+            env_entries_to_add[k] = st["value"]
+
+    rebuilt_sections: list[tuple[str | None, list[str]]] = []
+    has_context = False
+    has_env = False
+
+    for name, lines in sections:
+        if name == "Context":
+            has_context = True
+            out = [lines[0]]
+            replaced_unset = False
+            for line in lines[1:]:
+                if line.startswith("unset-environment="):
+                    if new_unset and not replaced_unset:
+                        out.append("unset-environment=" + ";".join(new_unset) + ";\n")
+                        replaced_unset = True
+                else:
+                    out.append(line)
+            if new_unset and not replaced_unset:
+                out.append("unset-environment=" + ";".join(new_unset) + ";\n")
+            if any(l.strip() for l in out[1:]):
+                rebuilt_sections.append((name, out))
+        elif name == "Environment":
+            has_env = True
+            out = [lines[0]]
+            seen_keys = set()
+            for line in lines[1:]:
+                if "=" in line and not line.lstrip().startswith("#"):
+                    k = line.split("=", 1)[0]
+                    if k in key_set:
+                        if k in env_entries_to_add and k not in seen_keys:
+                            out.append(f"{k}={env_entries_to_add[k]}\n")
+                            seen_keys.add(k)
+                        continue
+                out.append(line)
+            for k in TELEGRAM_ENV_KEYS:
+                if k in env_entries_to_add and k not in seen_keys:
+                    out.append(f"{k}={env_entries_to_add[k]}\n")
+            if any(l.strip() for l in out[1:]):
+                rebuilt_sections.append((name, out))
+        else:
+            rebuilt_sections.append((name, lines))
+
+    if new_unset and not has_context:
+        rebuilt_sections.append(("Context", ["[Context]\n", "unset-environment=" + ";".join(new_unset) + ";\n"]))
+    if env_entries_to_add and not has_env:
+        env_lines = ["[Environment]\n"] + [f"{k}={env_entries_to_add[k]}\n" for k in TELEGRAM_ENV_KEYS if k in env_entries_to_add]
+        rebuilt_sections.append(("Environment", env_lines))
+
+    # Drop empty trailing blank lines between dropped sections
+    rendered_chunks: list[str] = []
+    for idx, (name, lines) in enumerate(rebuilt_sections):
+        body = "".join(lines).strip("\n")
+        if body:
+            rendered_chunks.append(body + "\n")
+    final_text = "\n".join(rendered_chunks)
+
+    if not final_text.strip():
+        if remove_if_empty and override_path.exists():
+            override_path.unlink()
+        return
+
+    atomic_write_bytes(override_path, final_text.encode("utf-8"), mode=0o644)
+
+
+def handle_telegram(state: dict) -> int:
+    override_path = get_flatpak_override_file(TELEGRAM_APP_ID)
+    existed, current_tri = read_telegram_tri_state(override_path)
+    rec = state["targets"].get("telegram")
+
+    if current_tri == TELEGRAM_TARGET_STATE:
+        if MODE == "apply":
+            if rec is None:
+                state["targets"]["telegram"] = {
+                    "override_path": str(override_path),
+                    "file_existed": existed,
+                    "orig_keys": current_tri,
+                    "applied_keys": TELEGRAM_TARGET_STATE,
+                    "status": "applied",
+                }
+                save_state(state)
+            elif rec.get("status") == "pending" and rec.get("pending_keys") == TELEGRAM_TARGET_STATE:
+                rec["applied_keys"] = TELEGRAM_TARGET_STATE
+                rec["status"] = "applied"
+                rec.pop("pending_keys", None)
+                state["targets"]["telegram"] = rec
+                save_state(state)
+        format_action("UNCHANGED", f"flatpak user override for {TELEGRAM_APP_ID}")
+        return 0
+
+    if rec is not None:
+        if rec.get("status") == "pending":
+            valid_states = [s for s in (rec.get("orig_keys"), rec.get("applied_keys"), rec.get("pending_keys")) if s is not None]
+            tg_modified = current_tri not in valid_states
+        else:
+            tg_modified = rec.get("applied_keys") is not None and current_tri != rec.get("applied_keys")
+    else:
+        tg_modified = False
+    if tg_modified:
+        format_action(
+            "SKIP-MODIFIED",
+            f"flatpak user override for {TELEGRAM_APP_ID} was modified after install; refusing to overwrite manual edits",
+        )
+        return 1
+
+    cmd = [
+        FLATPAK_BIN,
+        "override",
+        "--user",
+        "--env=QT_QPA_PLATFORM=wayland",
+        "--unset-env=QT_IM_MODULE",
+        "--env=QT_IM_MODULES=wayland;ibus",
+        TELEGRAM_APP_ID,
+    ]
+    if MODE == "dry-run":
+        format_action("FLATPAK-OVERRIDE", " ".join(shlex.quote(c) for c in cmd))
+        return 0
+
+    if os.path.isabs(FLATPAK_BIN):
+        if not os.access(FLATPAK_BIN, os.X_OK):
+            format_action("ERROR", f"flatpak binary not executable: {FLATPAK_BIN}")
+            return 1
+    elif shutil.which(FLATPAK_BIN) is None:
+        format_action("ERROR", f"flatpak binary not found: {FLATPAK_BIN}")
+        return 1
+
+    was_new = rec is None
+    if rec is None:
+        rec = {
+            "override_path": str(override_path),
+            "file_existed": existed,
+            "orig_keys": current_tri,
+        }
+
+    # Persist recovery credentials BEFORE invoking flatpak override.
+    rec["override_path"] = str(override_path)
+    rec["status"] = "pending"
+    rec["pending_keys"] = TELEGRAM_TARGET_STATE
+    state["targets"]["telegram"] = rec
+    save_state(state)
+
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        existed_after, tri_after = read_telegram_tri_state(override_path)
+        if was_new and existed_after == existed and tri_after == current_tri:
+            del state["targets"]["telegram"]
+            save_state(state)
+        format_action("ERROR", f"flatpak override failed ({proc.returncode}): {proc.stderr.strip()}")
+        return 1
+
+    rec["override_path"] = str(override_path)
+    rec["applied_keys"] = TELEGRAM_TARGET_STATE
+    rec["status"] = "applied"
+    rec.pop("pending_keys", None)
+    state["targets"]["telegram"] = rec
+    save_state(state)
+    format_action("APPLIED", f"flatpak user override for {TELEGRAM_APP_ID}")
+    return 0
+
+
+def rollback_telegram(state: dict) -> int:
+    rec = state["targets"].get("telegram")
+    if rec is None:
+        format_action("UNCHANGED", f"no recorded telegram override to rollback")
+        return 0
+
+    override_path = Path(rec.get("override_path") or get_flatpak_override_file(TELEGRAM_APP_ID))
+    _, current_tri = read_telegram_tri_state(override_path)
+    if rec.get("status") == "pending":
+        valid_states = [s for s in (rec.get("orig_keys"), rec.get("applied_keys"), rec.get("pending_keys")) if s is not None]
+        tg_modified = current_tri not in valid_states
+    else:
+        tg_modified = current_tri != rec.get("applied_keys")
+    if tg_modified:
+        format_action(
+            "SKIP-MODIFIED",
+            f"flatpak user override for {TELEGRAM_APP_ID} was modified after install; refusing to rollback",
+        )
+        return 1
+
+    # Never call `flatpak override --reset`! Precisely restore only the 3 managed keys and preserve all other settings.
+    if rec.get("orig_keys") == current_tri:
+        del state["targets"]["telegram"]
+        save_state(state)
+        format_action("UNCHANGED", f"flatpak user override for {TELEGRAM_APP_ID} already matches original values")
+        return 0
+
+    write_flatpak_override_tri_state(
+        override_path,
+        rec["orig_keys"],
+        remove_if_empty=not rec.get("file_existed", False),
+    )
+    del state["targets"]["telegram"]
+    save_state(state)
+    format_action("RESTORED", f"flatpak user override for {TELEGRAM_APP_ID} (3 managed keys only)")
+    return 0
+
+
+def rollback_targets(targets: list[str], state: dict) -> int:
+    errors = 0
+    target_wrappers = {
+        "chrome": ["google-chrome", "piano-wayland-ime"],
+        "kodex": ["google-chrome", "piano-wayland-ime"],
+        "feishu": ["feishu-wayland", "piano-wayland-ime"],
+        "telegram": [],
+    }
+
+    for t in targets:
+        if t == "telegram":
+            errors += rollback_telegram(state)
+            continue
+        rec = state["targets"].get(t)
+        target_conflict = False
+        if rec is None:
+            format_action("UNCHANGED", f"no recorded state for target '{t}'")
+        else:
+            path = Path(rec["path"])
+            _, conflict, backup_to_cleanup = rollback_managed_file(path, rec)
+            if conflict:
+                errors += 1
+                target_conflict = True
+            else:
+                del state["targets"][t]
+                save_state(state)
+                remove_backup(backup_to_cleanup)
+
+        if target_conflict:
+            # Preserve target state and all wrapper dependencies intact so the kept desktop entry never dangles.
+            continue
+
+        # Detach this target from wrapper ownership; rollback wrapper once no target owns it.
+        for wkey in target_wrappers[t]:
+            wrec = state["wrappers"].get(wkey)
+            if not wrec:
+                continue
+            owners = wrec.get("owners", [])
+            remaining = [o for o in owners if o != t]
+            if remaining:
+                if remaining != owners:
+                    wrec["owners"] = remaining
+                    save_state(state)
+                continue
+            wpath = Path(wrec["path"])
+            _, conflict, wbackup_to_cleanup = rollback_managed_file(wpath, wrec)
+            if conflict:
+                errors += 1
+            else:
+                del state["wrappers"][wkey]
+                save_state(state)
+                remove_backup(wbackup_to_cleanup)
+    return errors
+
+
+def main():
+    targets = parse_targets()
+    state = load_state()
+    errors = 0
+
+    if MODE == "rollback":
+        errors += rollback_targets(targets, state)
+        save_state(state)
+        sys.exit(1 if errors else 0)
+
+    handlers = {
+        "chrome": handle_chrome,
+        "kodex": handle_kodex,
+        "feishu": handle_feishu,
+        "telegram": handle_telegram,
+    }
+    for t in targets:
+        errors += handlers[t](state)
+
+    if MODE == "apply":
+        save_state(state)
+
+    sys.exit(1 if errors else 0)
+
+
+if __name__ == "__main__":
+    main()
+PY

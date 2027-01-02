@@ -6,6 +6,12 @@ set -euo pipefail
 # CHROME_CONFIG_HOME anchor with an explicit --user-data-dir pointing to the
 # real profile directory causes IsUsingDefaultDataDirectory() to return false.
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=piano-wayland-ime
+if [[ -r "$SCRIPT_DIR/piano-wayland-ime" ]]; then
+  source "$SCRIPT_DIR/piano-wayland-ime"
+fi
+
 REAL_CHROME="${REAL_CHROME_BIN:-/opt/google/chrome/google-chrome}"
 DEFAULT_USER_DATA_DIR="${CHROME_USER_DATA_DIR:-$HOME/.config/google-chrome}"
 NONDEFAULT_ANCHOR="${CHROME_NONDEFAULT_ANCHOR:-$HOME/.cache/chrome-nondefault-anchor}"
@@ -32,6 +38,11 @@ for arg in "$@"; do
   esac
 done
 
+ime_args=()
+if ((passthrough_only == 0)) && declare -F piano_wayland_ime_build_args >/dev/null 2>&1; then
+  piano_wayland_ime_build_args ime_args "$@"
+fi
+
 extra_args=()
 if ((passthrough_only == 0 && has_user_data_dir == 0)); then
   export CHROME_CONFIG_HOME="$NONDEFAULT_ANCHOR"
@@ -45,8 +56,10 @@ fi
 if [[ "${CHROME_WRAPPER_DRY_RUN:-0}" == "1" ]]; then
   printf 'CHROME_CONFIG_HOME=%s\n' "${CHROME_CONFIG_HOME-}"
   printf 'EXEC=%s\n' "$REAL_CHROME"
-  printf 'ARG=%s\n' "${extra_args[@]}" "$@"
+  if ((${#ime_args[@]} + ${#extra_args[@]} + $# > 0)); then
+    printf 'ARG=%s\n' "${ime_args[@]}" "${extra_args[@]}" "$@"
+  fi
   exit 0
 fi
 
-exec "$REAL_CHROME" "${extra_args[@]}" "$@"
+exec "$REAL_CHROME" "${ime_args[@]}" "${extra_args[@]}" "$@"

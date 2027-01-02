@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=piano-wayland-ime
+if [[ -r "$SCRIPT_DIR/piano-wayland-ime" ]]; then
+  source "$SCRIPT_DIR/piano-wayland-ime"
+fi
+
+REAL_FEISHU="${REAL_FEISHU_BIN:-/usr/bin/bytedance-feishu-stable}"
+
+ime_args=()
+if declare -F piano_wayland_ime_build_args >/dev/null 2>&1; then
+  piano_wayland_ime_build_args ime_args "$@"
+fi
+
+if [[ "${FEISHU_WRAPPER_DRY_RUN:-0}" == "1" ]]; then
+  printf 'EXEC=%s\n' "$REAL_FEISHU"
+  if ((${#ime_args[@]} + $# > 0)); then
+    printf 'ARG=%s\n' "${ime_args[@]}" "$@"
+  fi
+  exit 0
+fi
+
+exec "$REAL_FEISHU" "${ime_args[@]}" "$@"
